@@ -132,6 +132,24 @@ class Storage:
                     created_at INTEGER,
                     PRIMARY KEY(day, exchange, coin, product)
                 );
+                CREATE TABLE IF NOT EXISTS exchange_trades(
+                    exchange TEXT,                -- 'OKX' / 'Bybit'
+                    trade_id TEXT,                -- унікальний ID виконання біржі
+                    order_id TEXT,                -- ID ордера
+                    symbol TEXT,                  -- 'BTCUSDT' або 'BTC-USDT'
+                    coin TEXT,                    -- базовий актив: 'BTC', 'ETH', 'SOL'...
+                    quote_coin TEXT,              -- котирувальна валюта: 'USDT', 'USDC'...
+                    side TEXT,                    -- 'buy' / 'sell'
+                    price REAL,                   -- ціна виконання
+                    qty REAL,                     -- кількість монети
+                    notional REAL,                -- обсяг у quote_coin (price * qty)
+                    fee REAL,                     -- комісія
+                    fee_coin TEXT,                -- валюта комісії
+                    ts INTEGER,                   -- час виконання у секундах (unix)
+                    PRIMARY KEY(exchange, trade_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_exchange_trades_coin ON exchange_trades(coin);
+                CREATE INDEX IF NOT EXISTS idx_exchange_trades_ts ON exchange_trades(ts);
                 """
             )
         self._migrate()
@@ -162,7 +180,7 @@ class Storage:
                 "DELETE FROM orders; DELETE FROM recommendations; "
                 "DELETE FROM alert_state; DELETE FROM settings; "
                 "DELETE FROM ibkr_contributions; DELETE FROM earn_deposits; "
-                "DELETE FROM earn_income;"
+                "DELETE FROM earn_income; DELETE FROM exchange_trades;"
             )
 
     # --- settings ---
@@ -420,8 +438,9 @@ class Storage:
         self.set_setting("earn_seen_products", json.dumps(merged[-800:]))
 
     # --- «краще місце для грошей»: яку саме пропозицію по монеті вже показали ---
-    # Без цього блок повторювався б щодня, поки гроші просто лежать на місці —
-    # сума в доларах дрейфує від нарахованих відсотків, а новини в цьому нема.
+    # Щоденний дайджест цей блок більше не шле — його питають командою /better
+    # і щоразу бачать поточну картину. Запис у налаштуваннях може лишитись від
+    # старих запусків; нові сюди не пишуться.
 
     def earn_seen_upgrades(self) -> dict:
         raw = self.get_setting("earn_seen_upgrades", "")
@@ -892,7 +911,26 @@ class Storage:
         }
 
     def filled_positions(self) -> dict:
-        """Зведення реально куплених (filled) по монетах: к-сть, вкладено, к-сть монет, середня ціна."""
+        """Зведення реально куплених (filled) по монетах.
+
+        Якщо в базі є завантажена історія угод з бірж (exchange_trades) — рахуємо
+        за нею: це фактичні гроші й угоди на біржах. Якщо історія ще не синхронізована
+        (або ключів немає) — повертаємо ручні підтвердження з таблиці orders.
+        """
+        if self.has_exchange_trades():
+            summary = self.exchange_portfolio_summary()
+            out = {}
+            for coin, s in summary.items():
+                if s["qty"] > 0 or s["invested"] > 0:
+                    out[coin] = {
+                        "count": s["count"],
+                        "invested": s["invested"],
+                        "qty": s["qty"],
+                        "avg_price": s["avg_price"],
+                    }
+            if out:
+                return out
+
         with self._conn() as c:
             rows = c.execute(
                 "SELECT coin, COUNT(*) AS n, SUM(notional) AS invested, SUM(qty) AS qty "
@@ -907,6 +945,141 @@ class Storage:
                 "invested": round(invested, 2),
                 "qty": qty,
                 "avg_price": (invested / qty) if qty else None,
+            }
+        return out
+
+    # --- історія угод з бірж (Bybit та OKX) ---
+
+    def save_exchange_trades(self, trades: list[dict]) -> int:
+        """Зберігає виконані угоди. Повтори ігноруються завдяки PRIMARY KEY(exchange, trade_id)."""
+        if not trades:
+            return 0
+        inserted = 0
+        with self._conn() as c:
+            for t in trades:
+                cur = c.execute(
+                    "INSERT OR IGNORE INTO exchange_trades("
+                    "exchange, trade_id, order_id, symbol, coin, quote_coin, side, price, qty, notional, fee, fee_coin, ts"
+                    ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        str(t.get("exchange") or ""),
+                        str(t.get("trade_id") or ""),
+                        str(t.get("order_id") or ""),
+                        str(t.get("symbol") or ""),
+                        str(t.get("coin") or "").upper(),
+                        str(t.get("quote_coin") or "").upper(),
+                        str(t.get("side") or "").lower(),
+                        float(t.get("price") or 0.0),
+                        float(t.get("qty") or 0.0),
+                        float(t.get("notional") or 0.0),
+                        float(t.get("fee") or 0.0),
+                        str(t.get("fee_coin") or "").upper(),
+                        int(t.get("ts") or 0),
+                    ),
+                )
+                if cur.rowcount > 0:
+                    inserted += 1
+        return inserted
+
+    def get_last_trade_ts(self, exchange: Optional[str] = None) -> Optional[int]:
+        """Час найсвіжішої угоди в базі (секунди) — для інкрементального довантаження."""
+        with self._conn() as c:
+            if exchange:
+                row = c.execute(
+                    "SELECT MAX(ts) AS max_ts FROM exchange_trades WHERE exchange=?", (exchange,)
+                ).fetchone()
+            else:
+                row = c.execute("SELECT MAX(ts) AS max_ts FROM exchange_trades").fetchone()
+            return int(row["max_ts"]) if row and row["max_ts"] is not None else None
+
+    def has_exchange_trades(self) -> bool:
+        """Чи є хоча б один біржовий трейд у базі."""
+        with self._conn() as c:
+            row = c.execute("SELECT COUNT(*) AS n FROM exchange_trades").fetchone()
+            return bool(row and row["n"] > 0)
+
+    def get_exchange_trades(self, coin: Optional[str] = None) -> list[dict]:
+        """Усі збережені угоди в хронологічному порядку."""
+        with self._conn() as c:
+            if coin:
+                rows = c.execute(
+                    "SELECT * FROM exchange_trades WHERE coin=? ORDER BY ts ASC",
+                    (coin.upper(),)
+                ).fetchall()
+            else:
+                rows = c.execute("SELECT * FROM exchange_trades ORDER BY ts ASC").fetchall()
+            return [dict(r) for r in rows]
+
+    def exchange_portfolio_summary(self, prices: Optional[dict] = None) -> dict:
+        """Розрахунок стану портфеля за повною історією угод.
+
+        Використовує зважену середню ціну входу (Weighted Average Cost Basis):
+        - кожна купівля додає обсяг і витрачені гроші, оновлюючи середню ціну
+        - продаж фіксує Realized PnL за поточною середньою і зменшує залишок
+        """
+        trades = self.get_exchange_trades()
+        if not trades:
+            return {}
+        prices = prices or {}
+        by_coin: dict[str, list[dict]] = {}
+        for t in trades:
+            c = t["coin"]
+            by_coin.setdefault(c, []).append(t)
+
+        out = {}
+        for coin, coin_trades in by_coin.items():
+            cur_qty = 0.0
+            cur_cost = 0.0
+            realized_pnl = 0.0
+            total_bought = 0.0
+            total_sold = 0.0
+            buy_count = 0
+            sell_count = 0
+
+            for t in coin_trades:
+                side = t["side"]
+                qty = float(t.get("qty") or 0.0)
+                price = float(t.get("price") or 0.0)
+                notional = float(t.get("notional") or (qty * price))
+                if side == "buy":
+                    cur_qty += qty
+                    cur_cost += notional
+                    total_bought += qty
+                    buy_count += 1
+                elif side == "sell":
+                    sell_count += 1
+                    total_sold += qty
+                    if cur_qty > 0:
+                        avg = cur_cost / cur_qty
+                        realized_pnl += qty * (price - avg)
+                        cur_qty = max(cur_qty - qty, 0.0)
+                        cur_cost = cur_qty * avg
+                    else:
+                        cur_qty = 0.0
+                        cur_cost = 0.0
+
+            avg_price = (cur_cost / cur_qty) if cur_qty > 1e-9 else (
+                (coin_trades[-1]["price"]) if coin_trades else None
+            )
+            market_price = prices.get(coin) or prices.get(coin.upper())
+            current_value = (cur_qty * market_price) if (market_price and cur_qty > 0) else None
+            unrealized_pnl = (current_value - cur_cost) if (current_value is not None and cur_cost > 0) else None
+            unrealized_pct = ((unrealized_pnl / cur_cost) * 100.0) if (unrealized_pnl is not None and cur_cost > 0) else None
+
+            out[coin] = {
+                "count": len(coin_trades),
+                "buy_count": buy_count,
+                "sell_count": sell_count,
+                "qty": round(cur_qty, 8),
+                "invested": round(cur_cost, 2),
+                "avg_price": round(avg_price, 2) if avg_price else None,
+                "market_price": market_price,
+                "current_value": round(current_value, 2) if current_value is not None else None,
+                "unrealized_pnl": round(unrealized_pnl, 2) if unrealized_pnl is not None else None,
+                "unrealized_pct": round(unrealized_pct, 1) if unrealized_pct is not None else None,
+                "realized_pnl": round(realized_pnl, 2),
+                "first_trade_ts": coin_trades[0]["ts"],
+                "last_trade_ts": coin_trades[-1]["ts"],
             }
         return out
 

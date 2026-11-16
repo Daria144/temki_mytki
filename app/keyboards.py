@@ -121,6 +121,28 @@ def build_alt_topup_kb(coin: str, amounts: List[int]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def build_portfolio_kb(has_keys: bool = True) -> InlineKeyboardMarkup:
+    """Кнопки під /portfolio: оновлення історії бірж та швидкий дамп для AI."""
+    rows = []
+    if has_keys:
+        rows.append([InlineKeyboardButton(text="🔄 Оновити історію з бірж", callback_data="pf:sync")])
+    rows.append([InlineKeyboardButton(text="📋 Дамп для AI (/status)", callback_data="pf:status")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_budget_kb(trading_total: float) -> InlineKeyboardMarkup | None:
+    """Кнопка встановлення/оновлення бюджету за балансом торгового акаунта."""
+    if trading_total <= 0:
+        return None
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text=f"🔄 Задати бюджет за балансом ({fmt_usd(trading_total)})",
+            callback_data=f"b:sync:{trading_total:g}",
+        )]
+    ])
+
+
+
 def build_fill_confirm_kb(orders: List[dict]) -> InlineKeyboardMarkup:
     """Підтвердження спрацювання: для кожного ордера «✅ виконався / ✖️ ні»."""
     rows = []

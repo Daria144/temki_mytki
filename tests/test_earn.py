@@ -129,6 +129,14 @@ def test_format_earn_without_amount_asks_for_it():
     assert "/earn 500" in text
 
 
+def test_format_earn_includes_upgrade_lines():
+    offers = [_stable("OKX", "USDT", [Tier(0, None, 0.05)])]
+    ups = ["• USDT: $1 200 на OKX лежить без діла. Краще у Bybit Savings."]
+    text = format_earn(offers, [], upgrade_lines=ups)
+    assert "💡 РЕВІЗІЯ: Є КРАЩЕ МІСЦЕ ДЛЯ ТВОЇХ ГРОШЕЙ" in text
+    assert "USDT: $1 200 на OKX лежить без діла" in text
+
+
 def test_format_earn_marks_unclear_withdrawal_for_staking():
     """OKX не віддає строк виводу публічно — не вигадуємо «будь-коли»."""
     staking = Offer("OKX", "ETH", 0.02, "staking", "mid", None, 0.0, None)
@@ -234,8 +242,8 @@ def test_upgrade_news_empty_without_keys():
     assert asyncio.run(_upgrade_news(types.SimpleNamespace(portfolio=None), [])) == ([], set(), {})
 
 
-def test_upgrade_news_skips_already_shown_offer():
-    """Та сама пропозиція другий день підряд — мовчимо, гроші нікуди не зникли."""
+def test_upgrade_news_repeats_a_known_offer():
+    """Ту саму пропозицію показуємо знову: цей текст питають командою, а не шлють щодня."""
     import asyncio
     import time
     import types
@@ -247,22 +255,13 @@ def test_upgrade_news_skips_already_shown_offer():
             return Portfolio(holdings=[Holding("OKX", "USDT", 1200.0, 1200.0, SPOT)],
                              failed=[], ts=time.time())
 
-    class _Store:
-        def __init__(self):
-            self.seen = {}
-
-        def earn_seen_upgrades(self):
-            return self.seen
-
     offers = [_stable("Bybit", "USDT", [Tier(0, None, 0.05)])]
     pf = Portfolio(holdings=[Holding("OKX", "USDT", 1200.0, 1200.0, SPOT)], failed=[], ts=time.time())
     sig = _upgrade_signature(upgrades(pf, offers, 0.0)[0])
-    st = _Store()
-    st.seen["USDT"] = sig
-    svc = types.SimpleNamespace(portfolio=Reader(), storage=st)
+    svc = types.SimpleNamespace(portfolio=Reader())
     lines, coins, sigs = asyncio.run(_upgrade_news(svc, offers))
-    assert lines == []                 # уже показували — вдруге не пишемо
-    assert coins == {"USDT"}           # але інші блоки про цю монету теж мовчать
+    assert len(lines) == 1
+    assert coins == {"USDT"}
     assert sigs == {"USDT": sig}
 
 
@@ -482,6 +481,118 @@ def test_upgrade_news_offers_the_split_when_one_move_is_not_enough():
     assert "$200 у Bybit Savings під 6.76%" in text
     assert "$239 у OKX Simple Earn під 3.50%" in text
     assert "~$22/рік зверху" in text
+
+
+def test_better_place_is_a_command_not_a_daily_push(monkeypatch):
+    """Щоденний earn-дайджест мовчить, навіть коли гроші лежать гірше.
+
+    Ту саму картину віддає /better — і віддає її щоразу, коли питають.
+    """
+    import asyncio
+    import time
+    import types
+    from app import alerts
+    from app.alerts import better_place_text
+    from app.config import config
+    from app.portfolio import SPOT, Holding, Portfolio
+    monkeypatch.setattr(config, "owner_id", 1)
+    monkeypatch.setattr(alerts, "_quiet_now", lambda: False)
+
+    class Reader:
+        async def fetch(self, prices=None):
+            return Portfolio(holdings=[Holding("OKX", "USDT", 1200.0, 1200.0, SPOT)],
+                             failed=[], ts=time.time())
+
+    class Earn:
+        async def offers(self):
+            return [_stable("Bybit", "USDT", [Tier(0, None, 0.05)])]
+
+        async def promos(self):
+            return []
+
+    class Store:
+        def alerts_enabled(self):
+            return True
+
+        def earn_quota_left(self, today=None):
+            return 1
+
+        def earn_muted(self):
+            return set()
+
+        def get_earn_rates(self):
+            return {}
+
+        def set_earn_rates(self, rates, today=None):
+            pass
+
+        def seen_products(self):
+            return {"Bybit:USDT:flex"}
+
+        def mark_products_seen(self, keys):
+            pass
+
+        def seen_promos(self):
+            return {"seed"}
+
+        def mark_promos_seen(self, keys):
+            pass
+
+        def earn_mute_register(self, target):
+            return 1
+
+        def earn_watch_promo(self, key, info):
+            pass
+
+        def mark_earn_notified(self, today=None):
+            pass
+
+        def reserved_for_buys(self):
+            return 0.0
+
+        def earn_deposits(self, status="active"):
+            return []
+
+        def get_budget(self):
+            return {"month": "", "amount": 0.0, "carry": 0.0}
+
+        def deployed_in_month(self, month):
+            return 0.0
+
+        def reserved_in_month(self, month):
+            return 0.0
+
+    class Bot:
+        def __init__(self):
+            self.sent = []
+
+        async def send_message(self, chat_id, text, reply_markup=None, **kwargs):
+            self.sent.append(text)
+
+    svc = types.SimpleNamespace(portfolio=Reader(), earn=Earn(), storage=Store(),
+                                market=None, coin_facts=None)
+    bot = Bot()
+    asyncio.run(alerts.earn_check(bot, svc))
+    assert bot.sent == []
+
+    text, coins = asyncio.run(better_place_text(svc))
+    assert "Є краще місце для твоїх грошей" in text
+    assert "лежить без діла" in text
+    assert coins == {"USDT"}
+    # Монету, яку просили не чіпати, команда теж не підсовує.
+    muted = Store()
+    muted.earn_muted = lambda: {"coin:USDT"}
+    quiet, quiet_coins = asyncio.run(better_place_text(
+        types.SimpleNamespace(portfolio=Reader(), earn=Earn(), storage=muted)))
+    assert "краще місце" not in quiet and quiet_coins == set()
+
+
+def test_better_place_explains_when_there_are_no_keys():
+    import asyncio
+    import types
+    from app.alerts import better_place_text
+    text, coins = asyncio.run(better_place_text(types.SimpleNamespace(portfolio=None)))
+    assert "ключі" in text and coins == set()
 
 
 def test_upgrade_news_shows_the_rate_that_matches_the_money():

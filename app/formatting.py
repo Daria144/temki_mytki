@@ -56,6 +56,13 @@ def fmt_qty(coin: str, q: float) -> str:
     return f"{q:.{decimals}f}"
 
 
+def fmt_qty_raw(coin: str, q: float) -> str:
+    """Чисте число для поля кількості монети на біржі — без зайвих нулів у кінці."""
+    decimals = 6 if coin == "BTC" else 4
+    s = f"{q:.{decimals}f}".rstrip("0").rstrip(".")
+    return s if s else "0"
+
+
 def fmt_usd(v: float) -> str:
     return f"${v:,.0f}".replace(",", " ")
 
@@ -65,7 +72,9 @@ def fmt_usd_raw(v: float) -> str:
 
     чисте число для поля суми лімітного ордера.
     """
-    return f"{v:.0f}"
+    if abs(v - round(v)) < 1e-4:
+        return f"{v:.0f}"
+    return f"{v:.2f}"
 
 
 def fmt_money(v: float) -> str:
@@ -562,12 +571,22 @@ def format_earn(
     explains: dict | None = None,
     prices: dict | None = None,
     reserved_usd: float = 0.0,
+    upgrade_lines: list[str] | None = None,
 ) -> str:
     """Куди покласти гроші. Вигода рахується окремо по кожній монеті,
     а по доларах — сходинками, щоб було видно межу вигоди.
     """
     explains = explains or {}
     out = ["💰 Куди покласти гроші — станом на зараз", ""]
+
+    if upgrade_lines:
+        out += [
+            "💡 РЕВІЗІЯ: Є КРАЩЕ МІСЦЕ ДЛЯ ТВОЇХ ГРОШЕЙ",
+            "",
+            *upgrade_lines,
+            "",
+        ]
+
     out += _stables_block(offers, free_usd)
     out += _lock_block(offers, free_usd, reserved_usd)
     out += _coins_block(offers, holdings or {}, prices or {})
@@ -1101,21 +1120,24 @@ def format_recommendation(rec: Recommendation) -> str:
     out = [
         f"{rec.headline} (на {fmt_usd(rec.amount)})",
         "Постав ті, на які є гроші — кожен можна підтвердити або пропустити кнопками нижче.",
+        "💡 Тапни на будь-яке число, щоб скопіювати в буфер і вставити на біржі:",
         "",
     ]
     i = 0
     for cp in rec.coins:
         if not cp.orders:
             continue
-        out.append(f"{cp.coin}:")
+        out.append(f"📌 {cp.coin}:")
         for o in cp.orders:
             i += 1
-            # Ціна й сума — в <code>, щоб тапнути й скопіювати саме число (без
-            # «$» і без пробілу-роздільника) прямо в поле лімітного ордера.
+            raw_p = fmt_price_raw(o.price)
+            raw_q = fmt_qty_raw(cp.coin, o.qty)
+            raw_u = fmt_usd_raw(o.notional)
             out.append(
-                f"#{i} · {fmt_qty(cp.coin, o.qty)} {cp.coin} по "
-                f"${CODE_OPEN}{fmt_price_raw(o.price)}{CODE_CLOSE} "
-                f"({CODE_OPEN}{fmt_usd_raw(o.notional)}{CODE_CLOSE}$)"
+                f"#{i} лімітний ордер:\n"
+                f"   • Ціна: {CODE_OPEN}{raw_p}{CODE_CLOSE} $\n"
+                f"   • Кількість: {CODE_OPEN}{raw_q}{CODE_CLOSE} {cp.coin}\n"
+                f"   • Сума: {CODE_OPEN}{raw_u}{CODE_CLOSE} $"
             )
         out.append("")
     if blocked:

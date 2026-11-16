@@ -757,8 +757,8 @@ def _split_lines(u: dict) -> list[str]:
 def _upgrade_signature(u: dict) -> str:
     """Підпис конкретної пропозиції переїзду — без суми в доларах, яка постійно
 
-    дрібно дрейфує разом із нарахованими відсотками. Якщо підпис той самий, що
-    й минулого разу, це не новина — гроші просто досі лежать там само.
+    дрібно дрейфує разом із нарахованими відсотками. Сума в підпис не входить
+    саме тому: інакше кожне нарахування відсотків виглядало б як нова порада.
     """
     target = u["offer"]
     return "|".join((
@@ -768,37 +768,41 @@ def _upgrade_signature(u: dict) -> str:
 
 
 async def _upgrade_news(services, offers: list,
-                        skip: Optional[set] = None) -> tuple[list[str], set, dict]:
+                        skip: Optional[set] = None,
+                        portfolio=None,
+                        limit: Optional[int] = MAX_PER_BLOCK) -> tuple[list[str], set, dict]:
     """Що варто перекласти, рахуючи з реальних залишків на біржах.
 
-    Порожньо, якщо ключів немає — тоді працюють інші блоки. Пропозицію, яку вже
-    показали і яка не змінилась, повторно в текст не кладемо — лише тримаємо
-    монету в other-блоках skip, щоб про неї не писали вдруге деінде.
+    Порожньо, якщо ключів немає. Це більше не щоденна новина: ту саму пораду
+    повторювати, поки гроші просто лежать на місці, було шумом. Текст питають
+    командою /better, і тоді показуємо поточну картину цілком, навіть якщо
+    вона не змінювалась.
+
+    portfolio можна передати вже прочитаним — щоб команда не ходила на біржу двічі.
+    limit=None знімає стелю щоденного блоку: за командою хочеться бачити все.
     """
-    reader = getattr(services, "portfolio", None)
-    if reader is None:
-        return [], set(), {}
-    try:
-        pf = await reader.fetch()
-    except Exception:  # noqa: BLE001
-        log.warning("earn_check: не вдалось прочитати баланси бірж", exc_info=True)
-        return [], set(), {}
-    if pf.empty:
+    if portfolio is None:
+        reader = getattr(services, "portfolio", None)
+        if reader is None:
+            return [], set(), {}
+        try:
+            pf = await reader.fetch()
+        except Exception:  # noqa: BLE001
+            log.warning("earn_check: не вдалось прочитати баланси бірж", exc_info=True)
+            return [], set(), {}
+    else:
+        pf = portfolio
+    if pf is None or pf.empty:
         return [], set(), {}
 
     skip = skip or set()
-    storage = getattr(services, "storage", None)
-    seen_sigs = storage.earn_seen_upgrades() if storage else {}
     lines, coins, sigs = [], set(), {}
     for u in upgrades(pf, offers, MIN_GAIN_YEAR):
         if u["coin"] in skip:
             continue
         coins.add(u["coin"])
-        sig = _upgrade_signature(u)
-        sigs[u["coin"]] = sig
-        if seen_sigs.get(u["coin"]) == sig:
-            continue  # та сама пропозиція, що й минулого разу — вже показали
-        if len(lines) >= MAX_PER_BLOCK:
+        sigs[u["coin"]] = _upgrade_signature(u)
+        if limit is not None and len(lines) >= limit:
             continue
         target = u["offer"]
         src = u["from_product"] or u["from_exchange"]
@@ -816,6 +820,58 @@ async def _upgrade_news(services, offers: list,
         part += _split_lines(u)
         lines.append("\n".join(part))
     return lines, coins, sigs
+
+
+_NO_KEYS = (
+    "Щоб порівняти, де вигідніше, потрібні ключі бірж — без них я не бачу, де лежать гроші."
+)
+_BALANCES_DOWN = "Не вдалось прочитати залишки на біржах. Спробуй ще раз трохи згодом."
+_NOTHING_TO_MOVE = "На біржах зараз не бачу грошей, які можна було б перекласти."
+_OFFERS_DOWN = "Не вдалось отримати пропозиції бірж. Спробуй ще раз трохи згодом."
+_ALREADY_BEST = (
+    "Зараз вигіднішого місця не бачу: гроші вже лежать там, де ставка не гірша "
+    "за доступні варіанти."
+)
+BETTER_PLACE_TITLE = "💡 Є краще місце для твоїх грошей:"
+
+
+async def better_place_text(services) -> tuple[str, set]:
+    """Текст команди /better: де вже покладені гроші могли б лежати вигідніше.
+
+    Щодня це не надсилається. Про «не цікаво» все одно памʼятаємо — монету,
+    яку просили не чіпати, сюди не кладемо.
+    """
+    reader = getattr(services, "portfolio", None)
+    if reader is None:
+        return _NO_KEYS, set()
+    try:
+        pf = await reader.fetch()
+    except Exception:  # noqa: BLE001
+        log.warning("better: не вдалось прочитати баланси бірж", exc_info=True)
+        return _BALANCES_DOWN, set()
+    if pf is None or pf.empty:
+        return _NOTHING_TO_MOVE, set()
+
+    earn = getattr(services, "earn", None)
+    if earn is None:
+        return _OFFERS_DOWN, set()
+    try:
+        offers = await earn.offers()
+    except Exception:  # noqa: BLE001
+        log.warning("better: пропозиції недоступні", exc_info=True)
+        return _OFFERS_DOWN, set()
+
+    storage = getattr(services, "storage", None)
+    muted = set()
+    if storage is not None:
+        muted = {t.split(":", 1)[1] for t in storage.earn_muted()
+                 if t.startswith("coin:")}
+    lines, coins, _ = await _upgrade_news(
+        services, offers, skip=muted, portfolio=pf, limit=None,
+    )
+    if not lines:
+        return _ALREADY_BEST, set()
+    return BETTER_PLACE_TITLE + "\n\n" + "\n\n".join(lines), coins
 
 
 # Скільки акцій узагалі віддаємо пораднику за один раз. Біржі сиплють по 40
@@ -1095,10 +1151,10 @@ async def earn_check(bot, services):
     muted_coins = {t.split(":", 1)[1] for t in services.storage.earn_muted()
                    if t.startswith("coin:")}
 
-    # Блоки додаються один до одного, але монета згадується лише раз: спершу там,
-    # де про неї сказано найконкретніше.
-    mine, seen_coins, upgrade_sigs = await _upgrade_news(services, offers, skip=muted_coins)
-    seen_coins |= muted_coins
+    # «Є краще місце для грошей» сюди навмисно не входить: та сама порада висіла
+    # щодня, поки гроші просто лежали на місці. Її питають командою /better.
+    # Монета згадується лише раз — спершу там, де про неї сказано найконкретніше.
+    seen_coins = set(muted_coins)
     fresh, new_coins, done_products = _new_products(services, offers, amounts, free,
                                                     skip=seen_coins)
     seen_coins |= new_coins
@@ -1122,7 +1178,6 @@ async def earn_check(bot, services):
     alt_lines, alt_coin = await _alt_news(services, offers, trust, skip=seen_coins)
 
     blocks = [
-        ("💡 Є краще місце для твоїх грошей:", mine),
         ("📉 Ставка по твоєму вкладу впала:", drops),
         ("🆕 Нові пропозиції на біржах:", fresh),
         ("📈 Ставки підросли:", jumps),
@@ -1155,8 +1210,6 @@ async def earn_check(bot, services):
         services.storage.mark_products_seen(done_products)
     if done_promos:
         services.storage.mark_promos_seen(done_promos)
-    if upgrade_sigs:
-        services.storage.mark_upgrades_seen(upgrade_sigs)
     for key, info in watch.items():
         services.storage.earn_watch_promo(key, info)
     services.storage.mark_earn_notified()
@@ -1229,8 +1282,9 @@ def _compose(blocks: list) -> list[str]:
     і знахідка просто зникала, ще й позначена переглянутою. Тепер нічого не
     губиться: що не влізло, їде наступним повідомленням.
 
-    Порядок у blocks і є порядком важливості: її гроші, нові пропозиції,
-    стрибки ставок, надійність монет, акції.
+    Порядок у blocks і є порядком важливості: падіння ставки по вже зробленому
+    вкладу, нові пропозиції, стрибки ставок, надійність монет, акції.
+    «Краще місце для грошей» у цей дайджест не входить — його питають /better.
     """
     messages: list[str] = []
     current: list[str] = []

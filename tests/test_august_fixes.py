@@ -146,9 +146,10 @@ def test_blocked_note_reaches_the_message():
 
 
 def test_recommendation_order_price_and_notional_are_tap_to_copy():
-    """Ціну й суму ордера можна тапнути й скопіювати — без «$» і без пробілів у числі.
+    """Ціну, кількість і суму ордера можна тапнути й скопіювати окремо.
 
-    Інакше їх треба було передруковувати вручну в поле лімітного ордера на біржі.
+    Кожне поле стоїть окремим рядком у <code>, без «$» і без зайвих символів,
+    щоб скопіювати в один клік і вставити у відповідне поле на біржі.
     """
     cp = CoinPlan(coin="BTC", price=67123.456, score=1.0, zone="buy", mayer=0.9,
                  orders=[Order(coin="BTC", price=67123.456, qty=0.0044, notional=295.0)])
@@ -159,10 +160,9 @@ def test_recommendation_order_price_and_notional_are_tap_to_copy():
     # Мітки копіювання присутні й охоплюють саме числа, без «$» і без пробілів.
     assert formatting.has_quote(text)
     html_text = formatting.to_html(text)
-    assert "<code>67123</code>" in html_text
-    assert "<code>295</code>" in html_text
-    # Поза <code> лишається звичний текст із «$» для читабельності.
-    assert "по $<code>" in html_text and "(<code>295</code>$)" in html_text
+    assert "Ціна: <code>67123</code>" in html_text
+    assert "Кількість: <code>0.0044</code> BTC" in html_text
+    assert "Сума: <code>295</code>" in html_text
 
 
 # --- 3. Спрацювання шукаємо по денних мінімумах, включно з днем створення ---

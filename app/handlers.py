@@ -36,12 +36,15 @@ from app.formatting import (
 )
 from app.keyboards import (
     build_active_orders_kb,
+    build_budget_kb,
     build_earn_kb,
+    build_earn_mute_kb,
     build_fill_confirm_kb,
     build_ibkr_kb,
     build_journal_confirm_kb,
     build_journal_due_kb,
     build_orders_kb,
+    build_portfolio_kb,
     flatten_rec,
 )
 from app.service import (
@@ -76,17 +79,16 @@ def _allowed(user_id: int) -> bool:
 HELP = (
     "Привіт! Я підказую, коли і якими лімітними ордерами докуповувати BTC/ETH "
     "(стратегія — довгострокове накопичення).\n\n"
+    "Основні команди:\n"
     "/invest [сума] — порада купити зараз (без суми бере порцію з місячного бюджету)\n"
-    "/budget <сума> — місячний бюджет (бот плавно вкладе за місяць; /budget +50 — долити)\n"
-    "/orders — мої активні ордери\n"
-    "/portfolio — мій портфель, прибуток і висновки по докупках\n"
-    "/status — повний стан моїх грошей одним текстом: скопіювати й вставити в чат "
-    "з AI, щоб порада була про МОЇ цифри, а не загальна\n"
-    "/earn [сума] — куди покласти вільні гроші під відсоток\n"
-    "     ➕ під /earn є кнопка «записати вклад»: я запамʼятаю строк і ставку, "
-    "під яку ти заходила, і нагадаю в день розморозки\n"
-    "/allocation — бажана пропорція BTC/ETH (напр. /allocation 60 40)\n"
-    "/ibkr — щомісячна купівля ETF на IBKR (окремо від крипти, у євро)\n"
+    "/portfolio — мій портфель: монети, середня ціна входу, прибуток і розподіл BTC/ETH\n"
+    "/orders — мої активні лімітні ордери (позначити виконаним або скасувати)\n"
+    "/budget <сума> — місячний бюджет DCA (/budget 300 або /budget +50)\n"
+    "/earn [сума] — куди покласти вільні гроші + ревізія моїх балансів на біржах\n"
+    "/ibkr — щомісячна купівля ETF на IBKR (окремо від крипти, у євро)\n\n"
+    "Додаткові налаштування:\n"
+    "/status — повний стан моїх грошей одним текстом (для чату з AI)\n"
+    "/allocation [btc eth] — змінити бажану пропорцію (напр. /allocation 60 40)\n"
     "/alerts on|off — сповіщення"
 )
 
@@ -462,32 +464,39 @@ async def cb_fill(callback: CallbackQuery, services: Services):
         pass
 
 
-def _budget_text(st: dict) -> str:
+def _budget_text(st: dict, trading_info: dict | None = None) -> str:
+    lines = []
     if not st["active"]:
-        lines = ["📅 Місячний бюджет ще не заданий на цей місяць."]
+        lines.append("📅 Місячний бюджет ще не заданий на цей місяць.")
         if st["carry"] > 0:
             lines.append(f"Перенесений залишок з минулого: {fmt_usd(st['carry'])} (додам зверху).")
-        lines.append("Задати: /budget 300")
-        return "\n".join(lines)
-    pct = int(st["deployed"] / st["total"] * 100) if st["total"] else 0
-    lines = [
-        f"📅 Місячний бюджет ({st['month']}):",
-        f"• Всього: {fmt_usd(st['total'])}",
-        f"• Реально куплено: {fmt_usd(st['deployed'])} ({pct}%)",
-    ]
-    # Заявки — це ще не витрачені гроші, тому окремим рядком і не в «куплено».
-    if st.get("reserved", 0) > 0:
-        lines.append(
-            f"• Висить у заявках: {fmt_usd(st['reserved'])} (гроші поки на місці)"
-        )
-    lines += [
-        f"• Залишок: {fmt_usd(st['remaining'])}",
-        f"• Днів до кінця місяця: {st['days_left']}",
-    ]
-    if st["on_track"]:
-        lines.append("✅ Темп нормальний — встигаємо.")
-    elif st["behind"] > 0:
-        lines.append(f"⏳ Трохи відстаємо від плану (~{fmt_usd(st['behind'])}). Доберемо на гарних цінах.")
+        lines.append("Задати: /budget 300 (або кнопкою нижче за балансом біржі)")
+    else:
+        pct = int(st["deployed"] / st["total"] * 100) if st["total"] else 0
+        lines.extend([
+            f"📅 Місячний бюджет ({st['month']}):",
+            f"• Всього: {fmt_usd(st['total'])}",
+            f"• Реально куплено: {fmt_usd(st['deployed'])} ({pct}%)",
+        ])
+        # Заявки — це ще не витрачені гроші, тому окремим рядком і не в «куплено».
+        if st.get("reserved", 0) > 0:
+            lines.append(
+                f"• Висить у заявках: {fmt_usd(st['reserved'])} (гроші поки на місці)"
+            )
+        lines.extend([
+            f"• Залишок: {fmt_usd(st['remaining'])}",
+            f"• Днів до кінця місяця: {st['days_left']}",
+        ])
+        if st["on_track"]:
+            lines.append("✅ Темп нормальний — встигаємо.")
+        elif st["behind"] > 0:
+            lines.append(f"⏳ Трохи відстаємо від плану (~{fmt_usd(st['behind'])}). Доберемо на гарних цінах.")
+
+    if trading_info and trading_info.get("total", 0.0) > 0:
+        det = f" ({', '.join(trading_info['details'])})" if len(trading_info.get("details", [])) > 1 else ""
+        lines.append("")
+        lines.append(f"💳 На торговому рахунку зараз: {fmt_usd(trading_info['total'])}{det}")
+
     return "\n".join(lines)
 
 
@@ -496,9 +505,43 @@ async def cmd_budget(message: Message, command: CommandObject, services: Service
     if not _allowed(message.from_user.id):
         return
     budget.rollover_if_needed(services.storage)
+    reader = getattr(services, "portfolio", None)
+    has_keys = bool(reader and (reader.cfg.has_okx or reader.cfg.has_bybit))
+    args = (command.args or "").strip().lower()
+
+    if args == "sync" and has_keys:
+        trading_info = await reader.trading_stables_balance()
+        tot = trading_info.get("total", 0.0)
+        if tot <= 0:
+            await message.answer("На торговому акаунті не бачу вільних USDT/USDC.")
+            return
+        res = budget.sync_from_trading_balance(services.storage, tot)
+        st = budget.status(services.storage)
+        text = f"✅ Бюджет синхронізовано з балансом біржі ({fmt_usd(tot)}).\n\n" + _budget_text(st, trading_info)
+        await message.answer(text, reply_markup=build_budget_kb(tot))
+        await _propose_budget_orders(message, services)
+        return
+
     if not command.args:
         st = budget.status(services.storage)
-        await message.answer(_budget_text(st))
+        trading_info = None
+        if has_keys:
+            try:
+                trading_info = await reader.trading_stables_balance()
+            except Exception:  # noqa: BLE001
+                pass
+        tot = trading_info.get("total", 0.0) if trading_info else 0.0
+        if tot > 0:
+            res = budget.sync_from_trading_balance(services.storage, tot)
+            st = budget.status(services.storage)
+            text = f"✅ На торговому рахунку знайдено {fmt_usd(tot)}. Бюджет оновлено.\n\n" + _budget_text(st, trading_info)
+            await message.answer(text, reply_markup=build_budget_kb(tot))
+            await _propose_budget_orders(message, services)
+            return
+
+        await message.answer(_budget_text(st, trading_info), reply_markup=build_budget_kb(tot))
+        if st["active"] and st["remaining"] > 0:
+            await _propose_budget_orders(message, services)
         return
 
     raw = command.args.replace(",", ".").strip()
@@ -526,7 +569,11 @@ async def cmd_budget(message: Message, command: CommandObject, services: Service
     out.append("Я плавно розгортатиму його за місяць — більше на просадках, менше коли дорого.")
     await message.answer("\n".join(out))
 
-    # Одразу дивимось ринок: чи варто вже щось поставити з цього бюджету.
+    await _propose_budget_orders(message, services)
+
+
+async def _propose_budget_orders(message: Message, services: Services):
+    """Одразу аналізує ринок і пропонує ордери з актуального бюджету."""
     await message.answer("Дивлюсь, чи є сенс ставити вже зараз…")
     try:
         rec, rec_id = await recommend(services)
@@ -542,6 +589,40 @@ async def cmd_budget(message: Message, command: CommandObject, services: Service
     keyboard = build_orders_kb(rec_id, flatten_rec(rec), {}) if rec.has_orders() else None
     extra = {"parse_mode": "HTML"} if has_quote(text) else {}
     await message.answer(to_html(text) if extra else text, reply_markup=keyboard, **extra)
+
+
+@router.callback_query(F.data.startswith("b:sync:"))
+async def cb_budget_sync(callback: CallbackQuery, services: Services):
+    """Встановлює залишок бюджету рівним балансу торгового акаунта."""
+    if not _allowed(callback.from_user.id):
+        return
+    raw = callback.data.split(":", 2)[2]
+    try:
+        amount = float(raw)
+    except ValueError:
+        await callback.answer("Невірна сума", show_alert=True)
+        return
+
+    res = budget.sync_from_trading_balance(services.storage, amount)
+    st = budget.status(services.storage)
+
+    trading_info = None
+    reader = getattr(services, "portfolio", None)
+    if reader is not None:
+        try:
+            trading_info = await reader.trading_stables_balance()
+        except Exception:  # noqa: BLE001
+            pass
+    tot = trading_info.get("total", 0.0) if trading_info else amount
+
+    text = _budget_text(st, trading_info)
+    try:
+        await callback.message.edit_text(text, reply_markup=build_budget_kb(tot))
+    except Exception:  # noqa: BLE001
+        pass
+
+    await callback.answer(f"✅ Бюджет оновлено: залишок {fmt_usd(res['remaining'])}", show_alert=False)
+    await _propose_budget_orders(callback.message, services)
 
 
 def _history_text(s: dict) -> str:
@@ -603,27 +684,127 @@ def _history_brief(s: dict) -> list[str]:
     return out
 
 
-@router.message(Command("portfolio"))
-async def cmd_portfolio(message: Message, services: Services):
-    if not _allowed(message.from_user.id):
-        return
-    pos = services.storage.filled_positions()
-    if not pos:
-        await message.answer(
-            "📦 Поки що нема виконаних докупок. Коли позначиш ордер виконаним (✅ у /orders) — "
-            "тут зʼявиться середня ціна входу, вкладена сума і поточний прибуток."
-        )
-        return
+async def get_portfolio_prices(services: Services) -> dict:
+    """Актуальні ринкові ціни для монет портфеля: з gather() + публічні тікери Bybit."""
+    prices: dict = {}
     try:
         data, _ = await gather(services)
-    except Exception as e:  # noqa: BLE001
-        await message.answer(f"Не вдалось отримати поточні ціни: {e}")
-        return
+        for coin, d in data.items():
+            if d.get("price"):
+                prices[coin.upper()] = float(d["price"])
+    except Exception:  # noqa: BLE001
+        pass
+    reader = getattr(services, "portfolio", None)
+    if reader is not None:
+        try:
+            pub = await reader._public_prices()
+            for c, p in pub.items():
+                if c not in prices:
+                    prices[c] = p
+        except Exception:  # noqa: BLE001
+            pass
+    return prices
 
-    out = ["📦 Мій портфель (за виконаними докупками):", ""]
+
+async def portfolio_text(services: Services) -> str:
+    """Форматує зведення портфеля: або за біржовими трейдами, або за ручними докупками."""
+    prices = await get_portfolio_prices(services)
+
+    if services.storage.has_exchange_trades():
+        summary = services.storage.exchange_portfolio_summary(prices)
+        active_coins = {
+            c: s for c, s in summary.items()
+            if (s.get("qty") or 0.0) > 1e-8 or (s.get("invested") or 0.0) > 0.01
+        }
+        if not active_coins:
+            return (
+                "📦 Усі позиції в завантаженій історії бірж наразі закриті (продані або виведені).\n"
+                "Щоб підтягнути свіжіші угоди, натисни кнопку нижче."
+            )
+
+        out = ["📦 Мій портфель (за річною історією бірж):", ""]
+        tot_invested = 0.0
+        tot_value = 0.0
+        tot_trades = sum(s.get("count", 0) for s in summary.values())
+
+        # Спочатку BTC, ETH, далі решта за вартістю або вкладенням
+        def sort_key(c):
+            if c == "BTC":
+                return (2, 0.0)
+            if c == "ETH":
+                return (1, 0.0)
+            return (0, float(active_coins[c].get("current_value") or active_coins[c].get("invested") or 0.0))
+
+        sorted_coins = sorted(active_coins.keys(), key=sort_key, reverse=True)
+
+        for coin in sorted_coins:
+            s = active_coins[coin]
+            invested = float(s.get("invested") or 0.0)
+            tot_invested += invested
+            qty = float(s.get("qty") or 0.0)
+            avg = s.get("avg_price")
+            val = s.get("current_value")
+
+            line = f"• {coin}: {fmt_units(qty)} {coin}, вкладено {fmt_usd(invested)}"
+            if avg:
+                line += f", середня ${fmt_price(avg)}"
+            if val is not None:
+                tot_value += val
+                pnl = s.get("unrealized_pnl") if s.get("unrealized_pnl") is not None else (val - invested)
+                pct = s.get("unrealized_pct") if s.get("unrealized_pct") is not None else (
+                    (pnl / invested * 100) if invested else 0.0
+                )
+                sign = "🟢" if pnl >= 0 else "🔴"
+                line += f"\n   зараз {fmt_usd(val)} ({sign} {pnl:+.2f}$, {pct:+.1f}%)"
+            elif s.get("market_price"):
+                val = qty * s["market_price"]
+                tot_value += val
+                pnl = val - invested
+                pct = (pnl / invested * 100) if invested else 0.0
+                sign = "🟢" if pnl >= 0 else "🔴"
+                line += f"\n   зараз {fmt_usd(val)} ({sign} {pnl:+.2f}$, {pct:+.1f}%)"
+            out.append(line)
+
+        pnl = tot_value - tot_invested
+        pct = (pnl / tot_invested * 100) if tot_invested else 0.0
+        sign = "🟢" if pnl >= 0 else "🔴"
+        out.append("")
+        out.append(f"💰 Разом: вкладено {fmt_usd(tot_invested)}, зараз {fmt_usd(tot_value)} ({sign} {pnl:+.2f}$, {pct:+.1f}%)")
+        out.append(f"Усього виконаних угод: {tot_trades}")
+
+        # Розподіл монет (фактично проти цілі)
+        symbols = list(config.symbols)
+        target = target_allocation(services.storage)
+        target_str = " / ".join(f"{c} {float(target.get(c, 0)):.0f}%" for c in symbols)
+        sym_vals = {c: float(active_coins.get(c, {}).get("current_value") or 0.0) for c in symbols}
+        tot_sym = sum(sym_vals.values())
+        if tot_sym > 0:
+            actual_str = " / ".join(f"{c} {round(sym_vals[c] / tot_sym * 100.0):.0f}%" for c in symbols)
+            out.append(f"🎯 Розподіл {'/'.join(symbols)}: фактично {actual_str} (ціль {target_str})")
+        else:
+            out.append(f"🎯 Бажаний розподіл {'/'.join(symbols)}: {target_str}")
+
+        brief = _history_brief(learning.summary(services.storage))
+        if brief:
+            out.append("")
+            out.extend(brief)
+
+        out.append("")
+        out.append("Розраховано за виконаними спотовими ордерами з Bybit та OKX.")
+        return "\n".join(out)
+
+    pos = services.storage.filled_positions()
+    if not pos:
+        return (
+            "📦 Поки що нема виконаних докупок. Коли позначиш ордер виконаним (✅ у /orders) "
+            "або підключиш read-only ключі бірж — тут зʼявиться середня ціна входу, вкладена сума "
+            "і поточний прибуток."
+        )
+
+    out = ["📦 Мій портфель (за виконаними докупками в боті):", ""]
     tot_invested = tot_value = 0.0
     for coin, p in pos.items():
-        price = (data.get(coin) or data.get(coin.upper()) or {}).get("price")
+        price = prices.get(coin) or prices.get(coin.upper())
         invested = p["invested"]
         tot_invested += invested
         line = f"{coin}: вкладено {fmt_usd(invested)}"
@@ -641,6 +822,7 @@ async def cmd_portfolio(message: Message, services: Services):
     if tot_value:
         pnl = tot_value - tot_invested
         pct = (pnl / tot_invested * 100) if tot_invested else 0.0
+        sign = "🟢" if pnl >= 0 else "🔴"
         out.append("")
         out.append(f"💰 Разом: вкладено {fmt_usd(tot_invested)}, зараз {fmt_usd(tot_value)} ({pnl:+.2f}$, {pct:+.1f}%)")
 
@@ -649,9 +831,115 @@ async def cmd_portfolio(message: Message, services: Services):
         out.append("")
         out.extend(brief)
 
+    # Розподіл монет для ручного обліку
+    symbols = list(config.symbols)
+    target = target_allocation(services.storage)
+    target_str = " / ".join(f"{c} {float(target.get(c, 0)):.0f}%" for c in symbols)
+    try:
+        actual = actual_allocation(services.storage, prices)
+    except Exception:  # noqa: BLE001
+        actual = {}
+    if actual and all(c in actual for c in symbols):
+        actual_str = " / ".join(f"{c} {round(float(actual.get(c, 0))):.0f}%" for c in symbols)
+        out.append("")
+        out.append(f"🎯 Розподіл {'/'.join(symbols)}: фактично {actual_str} (ціль {target_str})")
+    else:
+        out.append("")
+        out.append(f"🎯 Бажаний розподіл {'/'.join(symbols)}: {target_str}")
+
     out.append("")
-    out.append("Рахується лише за докупками, які ти позначила виконаними.")
-    await message.answer("\n".join(out))
+    out.append("Рахується лише за докупками, які ти позначила виконаними в боті.\n"
+               "💡 Щоб бачити тут актуальні дані прямо з бірж за весь рік — додай read-only ключі у .env.")
+    return "\n".join(out)
+
+
+@router.message(Command("portfolio"))
+async def cmd_portfolio(message: Message, command: CommandObject, services: Services):
+    if not _allowed(message.from_user.id):
+        return
+
+    reader = getattr(services, "portfolio", None)
+    has_keys = bool(reader and (reader.cfg.has_okx or reader.cfg.has_bybit))
+    args = (command.args or "").strip().lower()
+
+    if args == "sync" and has_keys:
+        await message.answer("Синхронізую історію угод з бірж за останній рік…")
+        stats = await reader.sync_trades(services.storage)
+        added = stats.get("total", 0)
+        errs = stats.get("errors") or []
+        note = f"\n⚠️ {'; '.join(errs)}" if errs else ""
+        text = await portfolio_text(services)
+        msg = f"✅ Синхронізація завершена (+{added} угод).{note}\n\n{text}" if added > 0 else f"Історія вже актуальна.{note}\n\n{text}"
+        await message.answer(msg, reply_markup=build_portfolio_kb())
+        return
+
+    # Якщо є ключі, але історія ще жодного разу не підтягувалась — підтягуємо
+    if has_keys and not services.storage.has_exchange_trades():
+        await message.answer("Перший запуск: зчитую історію угод з бірж за останній рік…")
+        stats = await reader.sync_trades(services.storage)
+        added = stats.get("total", 0)
+        errs = stats.get("errors") or []
+        note = f"\n⚠️ {'; '.join(errs)}" if errs else ""
+        text = await portfolio_text(services)
+        msg = f"✅ Завантажено {added} угод.{note}\n\n{text}" if added > 0 else text
+        await message.answer(msg, reply_markup=build_portfolio_kb())
+        return
+
+    text = await portfolio_text(services)
+    kb = build_portfolio_kb(has_keys=has_keys)
+    await message.answer(text, reply_markup=kb)
+
+
+@router.callback_query(F.data == "pf:sync")
+async def cb_portfolio_sync(callback: CallbackQuery, services: Services):
+    """Оновлення історії угод кнопкою під /portfolio."""
+    if not _allowed(callback.from_user.id):
+        return
+    reader = getattr(services, "portfolio", None)
+    if reader is None or not (reader.cfg.has_okx or reader.cfg.has_bybit):
+        await callback.answer("Ключі бірж не налаштовані у .env", show_alert=True)
+        return
+
+    await callback.answer("Оновлюю історію з бірж…")
+    stats = await reader.sync_trades(services.storage)
+    added = stats.get("total", 0)
+    errs = stats.get("errors") or []
+    err_note = f"\n⚠️ {'; '.join(errs)}" if errs else ""
+
+    text = await portfolio_text(services)
+    try:
+        await callback.message.edit_text(text, reply_markup=build_portfolio_kb(has_keys=True))
+    except Exception:  # noqa: BLE001
+        pass
+
+    msg = f"Історію оновлено (+{added} угод){err_note}" if added > 0 else f"Нових угод немає — історія актуальна{err_note}"
+    await callback.answer(msg, show_alert=bool(errs))
+
+
+@router.callback_query(F.data == "pf:status")
+async def cb_portfolio_status(callback: CallbackQuery, services: Services):
+    """Вивантажує повний дамп стану для стороннього AI за кнопкою під /portfolio."""
+    if not _allowed(callback.from_user.id):
+        return
+    await callback.answer("Збираю повний стан…")
+    try:
+        snap = await money_snapshot(services)
+    except Exception as e:  # noqa: BLE001
+        log.exception("status failed")
+        await callback.message.answer(f"Не вдалось зібрати стан: {e}")
+        return
+
+    parts = status_messages(snap)
+    for part in parts:
+        await callback.message.answer(
+            to_html(part), parse_mode="HTML",
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
+    if len(parts) > 1:
+        await callback.message.answer(
+            f"Це все — {len(parts)} частини. Скопіюй їх підряд у чат з AI, а вже "
+            "після них вставляй опис акції або питання."
+        )
 
 
 # --- повний стан грошей одним копіювальним текстом (для чату зі стороннім AI) ---
@@ -807,11 +1095,26 @@ async def earn_snapshot(services: Services, free_usd: float | None) -> tuple[str
         # Стейбли для гаманця — одні й ті самі гроші, тому рахуємо суму РАЗ:
         # інакше при сумуванні виходило кратне завищення.
         amounts["USDT"] = free_usd
+    # Ревізія: чи не лежать гроші гірше, ніж могли б
+    upgrade_lines = []
+    if getattr(services, "portfolio", None) is not None:
+        try:
+            from app.alerts import _upgrade_news
+            storage = getattr(services, "storage", None)
+            muted = set()
+            if storage is not None:
+                muted = {t.split(":", 1)[1] for t in storage.earn_muted()
+                         if t.startswith("coin:")}
+            lines, _, _ = await _upgrade_news(services, offers, skip=muted, limit=None)
+            upgrade_lines = lines
+        except Exception:  # noqa: BLE001
+            log.warning("earn: не вдалось отримати ревізію переїздів", exc_info=True)
+
     bodies = await services.earn.promo_bodies(good, limit=len(good))
     explains = await promo_advice(good, amounts, free_usd or 0.0,
                                   best_instant_rates(offers, WATCHED), bodies)
     return format_earn(offers, promos, holdings, free_usd, explains, prices,
-                       reserved), True
+                       reserved, upgrade_lines=upgrade_lines), True
 
 
 @router.message(Command("earn"))
@@ -839,6 +1142,31 @@ async def cmd_earn(message: Message, command: CommandObject, services: Services)
         await message.answer(
             to_html(part), parse_mode="HTML",
             reply_markup=build_earn_kb() if i == len(parts) - 1 else None,
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
+
+
+@router.message(Command("better"))
+async def cmd_better(message: Message, services: Services):
+    """Де вже покладені гроші могли б лежати вигідніше. Лише за запитом."""
+    if not _allowed(message.from_user.id):
+        return
+    # Імпорт тут, а не зверху: alerts сам імпортує handlers, інакше цикл.
+    from app.alerts import better_place_text
+
+    await message.answer("Порівнюю, де гроші лежать і де могли б…")
+    try:
+        text, coins = await better_place_text(services)
+    except Exception as e:  # noqa: BLE001
+        log.exception("better failed")
+        await message.answer(f"Не вдалось порівняти місця: {e}")
+        return
+    parts = split_message(text)
+    keyboard = build_earn_mute_kb(services.storage, sorted(coins))
+    for i, part in enumerate(parts):
+        await message.answer(
+            to_html(part), parse_mode="HTML",
+            reply_markup=keyboard if i == len(parts) - 1 else None,
             link_preview_options=LinkPreviewOptions(is_disabled=True),
         )
 

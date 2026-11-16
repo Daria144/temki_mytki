@@ -506,6 +506,239 @@ class PortfolioReader:
         """Усі залишки з обох бірж (кеш 5 хв). prices — готові ціни, якщо вже є."""
         return await self._cached("portfolio", PORTFOLIO_TTL, lambda: self._fetch(prices))
 
+    # --- історія угод та розрахунок портфеля ---
+
+    async def fetch_bybit_executions(self, days: int = 365, since_ts: Optional[int] = None) -> list[dict]:
+        """Вивантажує історію виконаних ордерів з Bybit (спот).
+
+        Bybit вимагає, щоб вікно [startTime, endTime] не перевищувало 7 днів.
+        Тому гортаємо 7-денними чанками від стартової дати до поточної миті.
+        """
+        if not self.cfg.has_bybit:
+            return []
+        now_ms = int(time.time() * 1000)
+        start_ms = (since_ts * 1000) if since_ts else (now_ms - days * 86400 * 1000)
+        if start_ms >= now_ms:
+            return []
+
+        chunk_ms = 7 * 86400 * 1000
+        cur_start = start_ms
+        out = []
+        seen_ids = set()
+
+        while cur_start < now_ms:
+            cur_end = min(cur_start + chunk_ms, now_ms)
+            cursor = ""
+            while True:
+                params = {
+                    "category": "spot",
+                    "startTime": cur_start,
+                    "endTime": cur_end,
+                    "limit": 100,
+                }
+                if cursor:
+                    params["cursor"] = cursor
+                try:
+                    res = await self._bybit("/v5/execution/list", params)
+                except Exception as e:
+                    log.warning("fetch_bybit_executions: не вдалось отримати чанк %s-%s (%s)", cur_start, cur_end, e)
+                    break
+
+                items = (res.get("list") or [])
+                for it in items:
+                    exec_id = str(it.get("execId") or "")
+                    if not exec_id or exec_id in seen_ids:
+                        continue
+                    seen_ids.add(exec_id)
+                    sym = str(it.get("symbol") or "")
+                    coin, quote = split_symbol(sym)
+                    price = _num(it.get("execPrice")) or 0.0
+                    qty = _num(it.get("execQty")) or 0.0
+                    notional = _num(it.get("execValue")) or (price * qty)
+                    exec_time_ms = _num(it.get("execTime")) or cur_start
+                    out.append({
+                        "exchange": "Bybit",
+                        "trade_id": exec_id,
+                        "order_id": str(it.get("orderId") or ""),
+                        "symbol": sym,
+                        "coin": coin,
+                        "quote_coin": quote,
+                        "side": str(it.get("side") or "").lower(),
+                        "price": price,
+                        "qty": qty,
+                        "notional": notional,
+                        "fee": _num(it.get("execFee")) or 0.0,
+                        "fee_coin": str(it.get("feeCurrency") or "").upper(),
+                        "ts": int(exec_time_ms / 1000),
+                    })
+                cursor = str(res.get("nextPageCursor") or "").strip()
+                if not cursor or not items:
+                    break
+            cur_start = cur_end
+        return out
+
+    async def fetch_okx_fills(self, days: int = 365, since_ts: Optional[int] = None) -> list[dict]:
+        """Вивантажує історію угод з OKX (спот).
+
+        OKX тримає свіжі 3 місяці в /trade/fills-history, а старіші — в
+        /trade/fills-history-archive. Гортаємо через 'after' (назад у минуле).
+        """
+        if not self.cfg.has_okx:
+            return []
+        now_ts = int(time.time())
+        start_ts = since_ts if since_ts else (now_ts - days * 86400)
+        start_ms = start_ts * 1000
+
+        endpoints = ["/api/v5/trade/fills-history"]
+        three_months_ago_ms = (now_ts - 85 * 86400) * 1000
+        if start_ms < three_months_ago_ms:
+            endpoints.append("/api/v5/trade/fills-history-archive")
+
+        out = []
+        seen_ids = set()
+
+        for ep in endpoints:
+            after = ""
+            while True:
+                params = {"instType": "SPOT", "limit": 100}
+                if after:
+                    params["after"] = after
+                try:
+                    items = await self._okx(ep, params)
+                except Exception as e:
+                    log.warning("fetch_okx_fills: помилка для %s (%s)", ep, e)
+                    break
+                if not items:
+                    break
+
+                reach_end = False
+                for it in items:
+                    trade_id = str(it.get("tradeId") or it.get("billId") or "")
+                    if not trade_id or trade_id in seen_ids:
+                        continue
+                    seen_ids.add(trade_id)
+                    fill_time_ms = _num(it.get("fillTime")) or 0.0
+                    if fill_time_ms and fill_time_ms < start_ms:
+                        reach_end = True
+                        break
+                    sym = str(it.get("instId") or "")
+                    coin, quote = split_symbol(sym)
+                    price = _num(it.get("fillPx")) or 0.0
+                    qty = _num(it.get("fillSz")) or 0.0
+                    out.append({
+                        "exchange": "OKX",
+                        "trade_id": trade_id,
+                        "order_id": str(it.get("ordId") or ""),
+                        "symbol": sym,
+                        "coin": coin,
+                        "quote_coin": quote,
+                        "side": str(it.get("side") or "").lower(),
+                        "price": price,
+                        "qty": qty,
+                        "notional": price * qty,
+                        "fee": abs(_num(it.get("fee")) or 0.0),
+                        "fee_coin": str(it.get("feeCcy") or "").upper(),
+                        "ts": int(fill_time_ms / 1000) if fill_time_ms else start_ts,
+                    })
+
+                if reach_end:
+                    break
+                last_id = str(items[-1].get("billId") or items[-1].get("tradeId") or "")
+                if not last_id or last_id == after:
+                    break
+                after = last_id
+        return out
+
+    async def sync_trades(self, storage, days: int = 365) -> dict:
+        """Синхронізує історію угод з усіх налаштованих бірж у локальну базу даних.
+
+        Якщо в базі вже є угоди, починає з часу останньої угоди (мінус 1 день
+        запасу на випадок затримок біржі), щоб не перечитувати весь рік щоразу.
+        """
+        stats = {"Bybit": 0, "OKX": 0, "total": 0, "errors": []}
+
+        if self.cfg.has_bybit:
+            last_ts = storage.get_last_trade_ts("Bybit")
+            since = max(last_ts - 86400, 0) if last_ts else None
+            try:
+                b_trades = await self.fetch_bybit_executions(days=days, since_ts=since)
+                added = storage.save_exchange_trades(b_trades)
+                stats["Bybit"] = added
+                stats["total"] += added
+            except Exception as e:
+                log.exception("Помилка синхронізації Bybit угод")
+                stats["errors"].append(f"Bybit: {e}")
+
+        if self.cfg.has_okx:
+            last_ts = storage.get_last_trade_ts("OKX")
+            since = max(last_ts - 86400, 0) if last_ts else None
+            try:
+                o_trades = await self.fetch_okx_fills(days=days, since_ts=since)
+                added = storage.save_exchange_trades(o_trades)
+                stats["OKX"] = added
+                stats["total"] += added
+            except Exception as e:
+                log.exception("Помилка синхронізації OKX угод")
+                stats["errors"].append(f"OKX: {e}")
+
+        return stats
+
+    async def trading_stables_balance(self) -> dict:
+        """Вільні стейбли на торгових/спотових рахунках бірж (Bybit Unified + OKX Trading).
+
+        Виключає фандинг і депозити в Earn — рахуємо лише те, що готове для ордерів.
+        """
+        from .formatting import fmt_usd
+        total = 0.0
+        by_exchange: dict[str, float] = {}
+        details: list[str] = []
+
+        if self.cfg.has_bybit:
+            try:
+                holdings = await self._bybit_unified()
+                bybit_stables = sum(h.value() for h in holdings if h.stable)
+                by_exchange["Bybit"] = round(bybit_stables, 2)
+                total += bybit_stables
+                if bybit_stables > 0:
+                    details.append(f"Bybit {fmt_usd(bybit_stables)}")
+            except Exception as e:
+                log.warning("trading_stables_balance Bybit: %s", e)
+
+        if self.cfg.has_okx:
+            try:
+                holdings = await self._okx_trading()
+                okx_stables = sum(h.value() for h in holdings if h.stable)
+                by_exchange["OKX"] = round(okx_stables, 2)
+                total += okx_stables
+                if okx_stables > 0:
+                    details.append(f"OKX {fmt_usd(okx_stables)}")
+            except Exception as e:
+                log.warning("trading_stables_balance OKX: %s", e)
+
+        return {
+            "total": round(total, 2),
+            "by_exchange": by_exchange,
+            "details": details,
+        }
+
+
+def split_symbol(symbol: str) -> tuple[str, str]:
+    """Розбиває біржовий символ пари на (монету, котирувальну валюту).
+
+    Напр. 'BTC-USDT' -> ('BTC', 'USDT'), 'ETHUSDT' -> ('ETH', 'USDT').
+    """
+    raw = symbol.upper().strip()
+    if "-" in raw:
+        p = raw.split("-", 1)
+        return p[0], p[1]
+    if "_" in raw:
+        p = raw.split("_", 1)
+        return p[0], p[1]
+    for q in ("USDT", "USDC", "EUR", "USD", "DAI", "BTC", "ETH"):
+        if raw.endswith(q) and len(raw) > len(q):
+            return raw[:-len(q)], q
+    return raw, "USDT"
+
 
 # --- головне порівняння: де гроші лежать проти де могли б ---
 

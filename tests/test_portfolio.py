@@ -537,8 +537,534 @@ def test_below_threshold_stays_silent_even_with_a_split():
     assert abs(r["split"]["gain_year_usd"] - 19.02) < 0.05
 
 
+def test_below_threshold_stays_silent_even_with_a_split():
+    """Її справжні $500 у OKX Simple Earn: навіть розклад дає $19 — це мовчання."""
+    p = Portfolio([Holding("OKX", "USDT", 500.0, 500.0, EARN, 0.01, "Simple Earn")])
+    assert upgrades(p, _live_usdt_offers()) == []
+    # А з нульовим порогом цифри все одно видно — саме їх і показує /status.
+    r = upgrades(p, _live_usdt_offers(), min_gain_year=0.0)[0]
+    assert abs(r["gain_year_usd"] - 13.80) < 0.05
+    assert abs(r["split"]["gain_year_usd"] - 19.02) < 0.05
+
+
+# --- перевірки синхронізації та обліку біржових угод (DCA, PnL) ---
+
+def test_split_symbol():
+    from app.portfolio import split_symbol
+    assert split_symbol("BTCUSDT") == ("BTC", "USDT")
+    assert split_symbol("BTC-USDT") == ("BTC", "USDT")
+    assert split_symbol("ETH_USDC") == ("ETH", "USDC")
+    assert split_symbol("SOLEUR") == ("SOL", "EUR")
+    assert split_symbol("DOGEUSD") == ("DOGE", "USD")
+
+
+def test_save_and_query_exchange_trades(tmp_path):
+    from app.storage import Storage
+    st = Storage(str(tmp_path / "trades.db"))
+    st.init()
+
+    trades = [
+        {
+            "exchange": "Bybit", "trade_id": "b1", "order_id": "o1", "symbol": "BTCUSDT",
+            "coin": "BTC", "quote_coin": "USDT", "side": "buy", "price": 60000.0,
+            "qty": 0.05, "notional": 3000.0, "fee": 3.0, "fee_coin": "USDT", "ts": 1700000000,
+        },
+        {
+            "exchange": "Bybit", "trade_id": "b2", "order_id": "o2", "symbol": "BTCUSDT",
+            "coin": "BTC", "quote_coin": "USDT", "side": "buy", "price": 70000.0,
+            "qty": 0.05, "notional": 3500.0, "fee": 3.5, "fee_coin": "USDT", "ts": 1700100000,
+        },
+    ]
+    added = st.save_exchange_trades(trades)
+    assert added == 2
+    # Повторний запис тих самих угод ігнорується
+    assert st.save_exchange_trades(trades) == 0
+
+    assert st.has_exchange_trades() is True
+    assert st.get_last_trade_ts("Bybit") == 1700100000
+    assert st.get_last_trade_ts("OKX") is None
+
+    all_trades = st.get_exchange_trades("BTC")
+    assert len(all_trades) == 2
+    assert all_trades[0]["trade_id"] == "b1"
+
+
+def test_exchange_portfolio_summary_dca(tmp_path):
+    from app.storage import Storage
+    st = Storage(str(tmp_path / "dca.db"))
+    st.init()
+
+    # Купили 0.05 BTC по $60k ($3000) і 0.05 BTC по $70k ($3500)
+    # Разом: 0.1 BTC, вкладено $6500, середня DCA $65,000
+    st.save_exchange_trades([
+        {
+            "exchange": "Bybit", "trade_id": "b1", "coin": "BTC", "quote_coin": "USDT",
+            "side": "buy", "price": 60000.0, "qty": 0.05, "notional": 3000.0, "ts": 1700000000,
+        },
+        {
+            "exchange": "OKX", "trade_id": "o1", "coin": "BTC", "quote_coin": "USDT",
+            "side": "buy", "price": 70000.0, "qty": 0.05, "notional": 3500.0, "ts": 1700100000,
+        },
+    ])
+
+    summary = st.exchange_portfolio_summary(prices={"BTC": 80000.0})
+    btc = summary["BTC"]
+    assert btc["qty"] == 0.1
+    assert btc["invested"] == 6500.0
+    assert btc["avg_price"] == 65000.0
+    assert btc["current_value"] == 8000.0
+    assert btc["unrealized_pnl"] == 1500.0
+    assert abs(btc["unrealized_pct"] - 23.1) < 0.1
+
+
+def test_exchange_portfolio_summary_with_sells(tmp_path):
+    from app.storage import Storage
+    st = Storage(str(tmp_path / "sell.db"))
+    st.init()
+
+    # Купили 1 ETH по $2000, потім 1 ETH по $3000 -> 2 ETH за $5000 (avg $2500)
+    # Продали 0.5 ETH по $3500 -> зафіксували 0.5 * ($3500 - $2500) = $500 прибутку
+    # Лишилось 1.5 ETH вартістю $3750, середня ціна лишається $2500
+    st.save_exchange_trades([
+        {"exchange": "Bybit", "trade_id": "e1", "coin": "ETH", "side": "buy", "price": 2000.0, "qty": 1.0, "notional": 2000.0, "ts": 1},
+        {"exchange": "Bybit", "trade_id": "e2", "coin": "ETH", "side": "buy", "price": 3000.0, "qty": 1.0, "notional": 3000.0, "ts": 2},
+        {"exchange": "Bybit", "trade_id": "e3", "coin": "ETH", "side": "sell", "price": 3500.0, "qty": 0.5, "notional": 1750.0, "ts": 3},
+    ])
+
+    summary = st.exchange_portfolio_summary(prices={"ETH": 4000.0})
+    eth = summary["ETH"]
+    assert eth["qty"] == 1.5
+    assert eth["invested"] == 3750.0
+    assert eth["avg_price"] == 2500.0
+    assert eth["realized_pnl"] == 500.0
+    assert eth["current_value"] == 6000.0
+    assert eth["unrealized_pnl"] == 2250.0
+
+
+def test_filled_positions_prioritizes_exchange_trades(tmp_path):
+    from app.storage import Storage
+    st = Storage(str(tmp_path / "prio.db"))
+    st.init()
+
+    # Записуємо ордер у стару таблицю orders
+    with st._conn() as c:
+        c.execute("INSERT INTO orders(rec_id, order_index, coin, price, qty, notional, status) "
+                  "VALUES(1, 0, 'BTC', 50000.0, 0.01, 500.0, 'filled')")
+
+    # Поки exchange_trades порожня — повертає старий результат
+    assert st.filled_positions()["BTC"]["invested"] == 500.0
+
+    # Додаємо біржову угоду — тепер filled_positions бере справжні дані з біржі
+    st.save_exchange_trades([
+        {"exchange": "Bybit", "trade_id": "t1", "coin": "BTC", "side": "buy", "price": 60000.0, "qty": 0.02, "notional": 1200.0, "ts": 1}
+    ])
+    res = st.filled_positions()
+    assert res["BTC"]["invested"] == 1200.0
+    assert res["BTC"]["qty"] == 0.02
+    assert res["BTC"]["avg_price"] == 60000.0
+
+
+def test_fetch_bybit_executions_parsing():
+    import types
+    cfg = _Cfg(bybit=True)
+    reader = PortfolioReader(cfg)
+
+    fake_response = {
+        "list": [
+            {
+                "execId": "ex-123",
+                "orderId": "ord-456",
+                "symbol": "BTCUSDT",
+                "side": "Buy",
+                "execPrice": "65000.5",
+                "execQty": "0.01",
+                "execValue": "650.005",
+                "execFee": "0.65",
+                "feeCurrency": "USDT",
+                "execTime": "1700000000000",
+            }
+        ],
+        "nextPageCursor": "",
+    }
+
+    async def fake_bybit(path, params=None):
+        return fake_response
+
+    reader._bybit = fake_bybit
+    trades = asyncio.run(reader.fetch_bybit_executions(days=7))
+    assert len(trades) == 1
+    t = trades[0]
+    assert t["exchange"] == "Bybit"
+    assert t["trade_id"] == "ex-123"
+    assert t["coin"] == "BTC"
+    assert t["quote_coin"] == "USDT"
+    assert t["price"] == 65000.5
+    assert t["qty"] == 0.01
+    assert t["notional"] == 650.005
+
+
+def test_fetch_okx_fills_parsing():
+    import time
+    cfg = _Cfg(okx=True)
+    reader = PortfolioReader(cfg)
+
+    recent_ms = str(int((time.time() - 3600) * 1000))
+    fake_response = [
+        {
+            "tradeId": "okx-tr-1",
+            "ordId": "okx-ord-1",
+            "instId": "ETH-USDT",
+            "side": "buy",
+            "fillPx": "3200.0",
+            "fillSz": "0.5",
+            "fee": "-0.0005",
+            "feeCcy": "ETH",
+            "fillTime": recent_ms,
+        }
+    ]
+
+    async def fake_okx(path, params=None):
+        return fake_response
+
+    reader._okx = fake_okx
+    trades = asyncio.run(reader.fetch_okx_fills(days=30))
+    assert len(trades) == 1
+    t = trades[0]
+    assert t["exchange"] == "OKX"
+    assert t["trade_id"] == "okx-tr-1"
+    assert t["coin"] == "ETH"
+    assert t["quote_coin"] == "USDT"
+    assert t["price"] == 3200.0
+    assert t["qty"] == 0.5
+    assert t["notional"] == 1600.0
+
+
+def test_sync_trades_orchestrator(tmp_path):
+    from app.storage import Storage
+    st = Storage(str(tmp_path / "sync.db"))
+    st.init()
+
+    cfg = _Cfg(okx=True, bybit=True)
+    reader = PortfolioReader(cfg)
+
+    reader.fetch_bybit_executions = lambda days=365, since_ts=None: asyncio.sleep(0, [
+        {"exchange": "Bybit", "trade_id": "b-sync", "coin": "SOL", "side": "buy", "price": 150.0, "qty": 1.0, "notional": 150.0, "ts": 100}
+    ])
+    reader.fetch_okx_fills = lambda days=365, since_ts=None: asyncio.sleep(0, [
+        {"exchange": "OKX", "trade_id": "o-sync", "coin": "BTC", "side": "buy", "price": 60000.0, "qty": 0.01, "notional": 600.0, "ts": 101}
+    ])
+
+    stats = asyncio.run(reader.sync_trades(st))
+    assert stats["Bybit"] == 1
+    assert stats["OKX"] == 1
+    assert stats["total"] == 2
+    assert st.has_exchange_trades() is True
+    assert len(st.get_exchange_trades()) == 2
+
+
+def test_portfolio_text_formatting(tmp_path):
+    import types
+    from app.handlers import Services, portfolio_text
+    from app.storage import Storage
+
+    st = Storage(str(tmp_path / "fmt.db"))
+    st.init()
+
+    # Додаємо дві купівлі
+    st.save_exchange_trades([
+        {"exchange": "Bybit", "trade_id": "b-1", "coin": "BTC", "quote_coin": "USDT", "side": "buy", "price": 60000.0, "qty": 0.02, "notional": 1200.0, "ts": 100},
+        {"exchange": "OKX", "trade_id": "o-1", "coin": "ETH", "quote_coin": "USDT", "side": "buy", "price": 3000.0, "qty": 0.5, "notional": 1500.0, "ts": 101},
+    ])
+
+    class FakeMarket:
+        async def fetch_coin(self, coin):
+            prices = {"BTC": 80000.0, "ETH": 3300.0}
+            return {"price": prices.get(coin, 0.0)}
+
+        async def fetch_fng(self):
+            return 50
+
+    svc = Services(storage=st, market=FakeMarket(), portfolio=None)
+    text = asyncio.run(portfolio_text(svc))
+
+    assert "за річною історією бірж" in text
+    assert "BTC" in text and "ETH" in text
+    assert "0.02" in text and "0.5" in text
+    assert "$1 200" in text and "$1 500" in text
+    assert "середня $60 000" in text
+    assert "середня $3 000" in text
+    assert "Разом: вкладено $2 700" in text
+    assert "🟢" in text
+
+
+def test_cmd_portfolio_sync_updates_and_replies(tmp_path):
+    import types
+    from aiogram.filters import CommandObject
+    from app.config import config
+    from app.handlers import Services, cmd_portfolio
+    from app.storage import Storage
+
+    st = Storage(str(tmp_path / "cmd.db"))
+    st.init()
+    config.owner_id = 123
+
+    class FakeMessage:
+        def __init__(self):
+            self.from_user = types.SimpleNamespace(id=123)
+            self.answers = []
+
+        async def answer(self, text, reply_markup=None, **kwargs):
+            self.answers.append({"text": text, "kb": reply_markup})
+
+    class FakeReader:
+        cfg = _Cfg(bybit=True)
+
+        async def sync_trades(self, storage, days=365):
+            storage.save_exchange_trades([
+                {"exchange": "Bybit", "trade_id": "synced-1", "coin": "BTC", "side": "buy", "price": 65000.0, "qty": 0.01, "notional": 650.0, "ts": 200}
+            ])
+            return {"Bybit": 1, "OKX": 0, "total": 1, "errors": []}
+
+        async def _public_prices(self):
+            return {"BTC": 70000.0}
+
+    class FakeMarket:
+        async def fetch_coin(self, coin):
+            return {"price": 70000.0}
+
+        async def fetch_fng(self):
+            return 50
+
+    svc = Services(storage=st, market=FakeMarket(), portfolio=FakeReader())
+    msg = FakeMessage()
+    cmd = CommandObject(prefix="/", command="portfolio", args="sync")
+
+    asyncio.run(cmd_portfolio(msg, cmd, svc))
+    assert len(msg.answers) == 2
+    assert "Синхронізую" in msg.answers[0]["text"]
+    final = msg.answers[1]["text"]
+    assert "Синхронізація завершена (+1 угод)" in final
+    assert "BTC" in final and "$650" in final
+
+
+def test_portfolio_text_includes_allocation(tmp_path):
+    import types
+    from app.handlers import Services, portfolio_text
+    from app.storage import Storage
+
+    st = Storage(str(tmp_path / "alloc.db"))
+    st.init()
+    st.set_allocation({"BTC": 70.0, "ETH": 30.0})
+
+    st.save_exchange_trades([
+        {"exchange": "Bybit", "trade_id": "b-1", "coin": "BTC", "quote_coin": "USDT", "side": "buy", "price": 60000.0, "qty": 0.07, "notional": 4200.0, "ts": 100},
+        {"exchange": "OKX", "trade_id": "o-1", "coin": "ETH", "quote_coin": "USDT", "side": "buy", "price": 3000.0, "qty": 0.6, "notional": 1800.0, "ts": 101},
+    ])
+
+    class FakeMarket:
+        async def fetch_coin(self, coin):
+            prices = {"BTC": 60000.0, "ETH": 3000.0}
+            return {"price": prices.get(coin, 0.0)}
+
+        async def fetch_fng(self):
+            return 50
+
+    svc = Services(storage=st, market=FakeMarket(), portfolio=None)
+    text = asyncio.run(portfolio_text(svc))
+
+    assert "🎯 Розподіл BTC/ETH:" in text
+    assert "ціль BTC 70% / ETH 30%" in text
+    assert "фактично BTC 70% / ETH 30%" in text
+
+
+def test_cb_portfolio_status_dumps_state(tmp_path):
+    import types
+    from app.config import config
+    from app.handlers import Services, cb_portfolio_status
+    from app.storage import Storage
+
+    st = Storage(str(tmp_path / "cb_stat.db"))
+    st.init()
+    config.owner_id = 999
+
+    class FakeMessage:
+        def __init__(self):
+            self.answers = []
+
+        async def answer(self, text, parse_mode=None, **kwargs):
+            self.answers.append({"text": text, "parse_mode": parse_mode})
+
+    class FakeCallback:
+        def __init__(self):
+            self.from_user = types.SimpleNamespace(id=999)
+            self.message = FakeMessage()
+            self.alerts = []
+
+        async def answer(self, text=None, show_alert=False):
+            self.alerts.append(text)
+
+    class FakeMarket:
+        async def fetch_coin(self, coin):
+            return {"price": 60000.0}
+
+        async def fetch_fng(self):
+            return 50
+
+    class FakeEarn:
+        async def offers(self):
+            return []
+
+        async def promos(self):
+            return []
+
+    cb = FakeCallback()
+    svc = Services(storage=st, market=FakeMarket(), earn=FakeEarn(), portfolio=None)
+
+    asyncio.run(cb_portfolio_status(cb, svc))
+    assert len(cb.alerts) == 1
+    assert "Збираю повний стан" in cb.alerts[0]
+    assert len(cb.message.answers) >= 1
+    full_text = "\n".join(a["text"] for a in cb.message.answers)
+    assert "фінансовий стан" in full_text
+
+
+def test_trading_stables_balance_reader():
+    from app.portfolio import Holding, PortfolioReader, SPOT
+    cfg = _Cfg(okx=True, bybit=True)
+    reader = PortfolioReader(cfg)
+
+    reader._bybit_unified = lambda: asyncio.sleep(0, [
+        Holding("Bybit", "USDT", 250.0, 250.0, SPOT),
+        Holding("Bybit", "BTC", 0.05, 3000.0, SPOT),
+    ])
+    reader._okx_trading = lambda: asyncio.sleep(0, [
+        Holding("OKX", "USDT", 75.0, 75.0, SPOT),
+        Holding("OKX", "ETH", 0.1, 300.0, SPOT),
+    ])
+
+    res = asyncio.run(reader.trading_stables_balance())
+    assert res["total"] == 325.0
+    assert res["by_exchange"]["Bybit"] == 250.0
+    assert res["by_exchange"]["OKX"] == 75.0
+    assert len(res["details"]) == 2
+
+
+def test_budget_sync_from_trading_balance(tmp_path):
+    import time
+    from app import budget
+    from app.storage import Storage
+
+    st = Storage(str(tmp_path / "bsync.db"))
+    st.init()
+
+    # Спершу нічого не куплено, задаємо $300 за балансом
+    res = budget.sync_from_trading_balance(st, 300.0)
+    assert res["total"] == 300.0
+    assert res["remaining"] == 300.0
+    assert res["deployed"] == 0.0
+
+    cur_status = budget.status(st)
+    assert cur_status["total"] == 300.0
+    assert cur_status["remaining"] == 300.0
+
+    # Якщо вже було куплено $100 у цьому місяці (імітуємо купівлю через orders)
+    now = int(time.time())
+    with st._conn() as c:
+        c.execute("INSERT INTO orders(rec_id, order_index, coin, price, qty, notional, status, created_at, filled_at) "
+                  "VALUES(1, 0, 'BTC', 60000.0, 0.00166, 100.0, 'filled', ?, ?)", (now, now))
+
+    # Тепер на балансі лишилось $150 USDT. Синхронізуємо:
+    res2 = budget.sync_from_trading_balance(st, 150.0)
+    assert res2["deployed"] == 100.0
+    assert res2["remaining"] == 150.0
+    assert res2["total"] == 250.0  # 100 куплено + 150 на балансі
+
+    cur_status2 = budget.status(st)
+    assert cur_status2["total"] == 250.0
+    assert cur_status2["deployed"] == 100.0
+    assert cur_status2["remaining"] == 150.0
+
+
+def test_cmd_budget_shows_trading_balance_and_button(tmp_path):
+    import types
+    from aiogram.filters import CommandObject
+    from app import budget
+    from app.config import config
+    from app.handlers import Services, cb_budget_sync, cmd_budget
+    from app.storage import Storage
+
+    st = Storage(str(tmp_path / "bcmd.db"))
+    st.init()
+    config.owner_id = 777
+
+    class FakeMessage:
+        def __init__(self):
+            self.from_user = types.SimpleNamespace(id=777)
+            self.answers = []
+
+        async def answer(self, text, reply_markup=None, **kwargs):
+            self.answers.append({"text": text, "kb": reply_markup})
+
+        async def edit_text(self, text, reply_markup=None, **kwargs):
+            self.answers.append({"text": text, "kb": reply_markup})
+
+    class FakeCallback:
+        def __init__(self, data, msg):
+            self.from_user = types.SimpleNamespace(id=777)
+            self.data = data
+            self.message = msg
+            self.alerts = []
+
+        async def answer(self, text=None, show_alert=False):
+            self.alerts.append(text)
+
+    class FakeReader:
+        cfg = _Cfg(bybit=True, okx=True)
+
+        async def trading_stables_balance(self):
+            return {
+                "total": 450.0,
+                "by_exchange": {"Bybit": 400.0, "OKX": 50.0},
+                "details": ["Bybit $400", "OKX $50"],
+            }
+
+    class FakeMarket:
+        async def fetch_coin(self, coin):
+            return {"price": 60000.0, "closes": [60000.0] * 30, "ts": [0] * 30}
+
+        async def fetch_fng(self):
+            return 50
+
+    svc = Services(storage=st, market=FakeMarket(), portfolio=FakeReader())
+    msg = FakeMessage()
+    cmd = CommandObject(prefix="/", command="budget", args=None)
+
+    # Виклик /budget: бачимо рядок про торговий рахунок, кнопку і пропозицію ордерів
+    asyncio.run(cmd_budget(msg, cmd, svc))
+    assert len(msg.answers) >= 2
+    first = msg.answers[0]["text"]
+    assert "На торговому рахунку знайдено $450" in first
+    assert "На торговому рахунку зараз: $450" in first
+    rec_text = msg.answers[-1]["text"]
+    assert "лімітний ордер" in rec_text or "почекати" in rec_text
+
+    # Перевіряємо, що бюджет встановився
+    st_now = budget.status(st)
+    assert st_now["active"] is True
+    assert st_now["total"] == 450.0
+    assert st_now["remaining"] == 450.0
+
+    # Натискаємо кнопку: b:sync:450
+    cb_msg = FakeMessage()
+    cb = FakeCallback("b:sync:450", cb_msg)
+    asyncio.run(cb_budget_sync(cb, svc))
+    assert "Бюджет оновлено" in cb.alerts[0]
+    assert len(cb_msg.answers) >= 2
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):
             fn()
     print("\nALL_PORTFOLIO_CHECKS_OK")
+

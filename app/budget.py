@@ -194,3 +194,24 @@ def add_for_month(storage, extra_amount: float) -> dict:
         "month": cur,
         "was_new": False,
     }
+
+
+def sync_from_trading_balance(storage, trading_stables_amount: float) -> dict:
+    """Підганяє бюджет місяця під фактичний залишок стейблів на торговому рахунку.
+
+    Залишок (remaining) має дорівнювати сумі на торговому рахунку:
+    remaining = total - deployed  =>  total = deployed + trading_stables_amount.
+    """
+    rollover_if_needed(storage)
+    cur = current_month()
+    deployed = storage.deployed_in_month(cur)
+    new_total = round(deployed + max(trading_stables_amount, 0.0), 2)
+    storage.set_budget(cur, new_total)
+    storage.set_budget_carry(0)
+    return {
+        "month": cur,
+        "deployed": round(deployed, 2),
+        "trading_balance": round(trading_stables_amount, 2),
+        "total": new_total,
+        "remaining": round(max(trading_stables_amount, 0.0), 2),
+    }

@@ -59,16 +59,12 @@ async def main():
                         portfolio=portfolio, etf=etf, coin_facts=coin_facts)
 
     await bot.set_my_commands([
-        BotCommand(command="invest",  description="Порада купити зараз (без суми — порція з бюджету)"),
-        BotCommand(command="budget",  description="Місячний бюджет: /budget 300 або /budget +50"),
-        BotCommand(command="orders",  description="Мої активні ордери у журналі"),
-        BotCommand(command="portfolio", description="Портфель: вкладено, вартість, прибуток, висновки"),
-        BotCommand(command="status",  description="Повний стан моїх грошей — скопіювати й вставити в чат з AI"),
-        BotCommand(command="earn",    description="Куди покласти вільні гроші під відсоток"),
-        BotCommand(command="allocation", description="Бажана пропорція BTC/ETH, напр. /allocation 60 40"),
-        BotCommand(command="ibkr",     description="Щомісячна купівля ETF на IBKR (у євро)"),
-        BotCommand(command="alerts",  description="Сповіщення: /alerts on або /alerts off"),
-        BotCommand(command="start",   description="Довідка і мій Telegram ID"),
+        BotCommand(command="invest",    description="Порада купити крипту зараз (порція з бюджету)"),
+        BotCommand(command="portfolio", description="Портфель: монети, середня ціна, прибуток і розподіл"),
+        BotCommand(command="orders",    description="Мої активні лімітні ордери"),
+        BotCommand(command="budget",    description="Місячний бюджет DCA: залишок і темп"),
+        BotCommand(command="earn",      description="Куди покласти вільні гроші + ревізія балансів"),
+        BotCommand(command="ibkr",      description="Щомісячна купівля ETF на IBKR (у євро)"),
     ])
 
     scheduler = setup_scheduler(bot, services)
