@@ -160,6 +160,8 @@ class Holding:
     # True — earned наростає за весь час позиції (OKX earnings, Bybit totalPnl).
     # False — це заробіток за один період і його треба сумувати, а не відніматись.
     earned_cumulative: bool = True
+    # Сума, заморожена у відкритих ордерах (spot limit)
+    locked: float = 0.0
 
     @property
     def idle(self) -> bool:
@@ -299,13 +301,15 @@ class PortfolioReader:
                 total = _num(row.get("eq"))
                 # У earn можна віддати тільки вільні гроші, не заморожені в ордерах.
                 amount = _num(row.get("availBal"))
+                cash = _num(row.get("cashBal")) or total
+                locked = max((cash or 0.0) - (amount or 0.0), 0.0) if amount is not None else 0.0
                 if amount is None:
-                    amount = _num(row.get("cashBal")) or total
-                if not coin or not amount or amount <= 0:
+                    amount = cash
+                if not coin or ((not amount or amount <= 0) and locked <= 0):
                     continue
                 eq_usd = _num(row.get("eqUsd"))
-                usd = eq_usd * amount / total if eq_usd and total else None
-                out.append(Holding("OKX", coin, amount, usd, SPOT))
+                usd = eq_usd * (amount or 0.0) / total if eq_usd and total else None
+                out.append(Holding("OKX", coin, amount or 0.0, usd, SPOT, locked=locked))
         return out
 
     async def _okx_funding(self) -> list:
@@ -383,12 +387,13 @@ class PortfolioReader:
                 if not coin or not total or total <= 0:
                     continue
                 # locked — заморожене відкритим спотовим ордером, це не вільні гроші.
-                amount = max(total - (_num(row.get("locked")) or 0.0), 0.0)
-                if amount <= 0:
+                locked = _num(row.get("locked")) or 0.0
+                amount = max(total - locked, 0.0)
+                if amount <= 0 and locked <= 0:
                     continue
                 usd_total = _num(row.get("usdValue"))
-                usd = usd_total * amount / total if usd_total else None
-                out.append(Holding("Bybit", coin, amount, usd, SPOT))
+                usd = usd_total * amount / total if usd_total and total else None
+                out.append(Holding("Bybit", coin, amount, usd, SPOT, locked=locked))
         return out
 
     async def _bybit_funding(self) -> list:
@@ -655,7 +660,7 @@ class PortfolioReader:
         Якщо в базі вже є угоди, починає з часу останньої угоди (мінус 1 день
         запасу на випадок затримок біржі), щоб не перечитувати весь рік щоразу.
         """
-        stats = {"Bybit": 0, "OKX": 0, "total": 0, "errors": []}
+        stats = {"Bybit": 0, "OKX": 0, "total": 0, "reconciled": [], "errors": []}
 
         if self.cfg.has_bybit:
             last_ts = storage.get_last_trade_ts("Bybit")
@@ -681,45 +686,115 @@ class PortfolioReader:
                 log.exception("Помилка синхронізації OKX угод")
                 stats["errors"].append(f"OKX: {e}")
 
+        # Автоматична звірка відкритих ліміток бота з реальними угодами на біржі
+        try:
+            reconciled = storage.reconcile_orders_with_trades()
+            stats["reconciled"] = reconciled
+        except Exception as e:
+            log.warning("reconcile_orders_with_trades: %s", e)
+
         return stats
 
     async def trading_stables_balance(self) -> dict:
-        """Вільні стейбли на торгових/спотових рахунках бірж (Bybit Unified + OKX Trading).
+        """Стейбли на торгових/спотових рахунках бірж (Bybit Unified + OKX Trading).
 
-        Виключає фандинг і депозити в Earn — рахуємо лише те, що готове для ордерів.
+        free — вільні стейбли, доступні для нових покупок прямо зараз.
+        locked — стейбли, вже заморожені у відкритих спотових лімітках.
+        total = free + locked.
         """
         from .formatting import fmt_usd
-        total = 0.0
+        free_total = 0.0
+        locked_total = 0.0
         by_exchange: dict[str, float] = {}
         details: list[str] = []
 
         if self.cfg.has_bybit:
             try:
                 holdings = await self._bybit_unified()
-                bybit_stables = sum(h.value() for h in holdings if h.stable)
-                by_exchange["Bybit"] = round(bybit_stables, 2)
-                total += bybit_stables
-                if bybit_stables > 0:
-                    details.append(f"Bybit {fmt_usd(bybit_stables)}")
+                bybit_free = sum(h.value() for h in holdings if h.stable)
+                bybit_locked = sum(h.locked for h in holdings if h.stable)
+                bybit_tot = bybit_free + bybit_locked
+                by_exchange["Bybit"] = round(bybit_tot, 2)
+                free_total += bybit_free
+                locked_total += bybit_locked
+                if bybit_tot > 0:
+                    details.append(f"Bybit {fmt_usd(bybit_tot)}" + (f" (вільно {fmt_usd(bybit_free)})" if bybit_locked > 0 else ""))
             except Exception as e:
                 log.warning("trading_stables_balance Bybit: %s", e)
 
         if self.cfg.has_okx:
             try:
                 holdings = await self._okx_trading()
-                okx_stables = sum(h.value() for h in holdings if h.stable)
-                by_exchange["OKX"] = round(okx_stables, 2)
-                total += okx_stables
-                if okx_stables > 0:
-                    details.append(f"OKX {fmt_usd(okx_stables)}")
+                okx_free = sum(h.value() for h in holdings if h.stable)
+                okx_locked = sum(h.locked for h in holdings if h.stable)
+                okx_tot = okx_free + okx_locked
+                by_exchange["OKX"] = round(okx_tot, 2)
+                free_total += okx_free
+                locked_total += okx_locked
+                if okx_tot > 0:
+                    details.append(f"OKX {fmt_usd(okx_tot)}" + (f" (вільно {fmt_usd(okx_free)})" if okx_locked > 0 else ""))
             except Exception as e:
                 log.warning("trading_stables_balance OKX: %s", e)
 
+        tot = round(free_total + locked_total, 2)
         return {
-            "total": round(total, 2),
+            "total": tot,
+            "free": round(free_total, 2),
+            "locked": round(locked_total, 2),
             "by_exchange": by_exchange,
             "details": details,
         }
+
+    async def fetch_open_orders(self) -> list[dict]:
+        """Отримує поточні активні лімітні ордери з Bybit та OKX."""
+        out = []
+        if self.cfg.has_bybit:
+            try:
+                res = await self._bybit("/v5/order/realtime", {"category": "spot", "limit": 50})
+                for it in (res.get("list") or []):
+                    sym = str(it.get("symbol") or "")
+                    coin, quote = split_symbol(sym)
+                    price = _num(it.get("price")) or 0.0
+                    qty = _num(it.get("qty")) or 0.0
+                    side = str(it.get("side") or "").lower()
+                    out.append({
+                        "exchange": "Bybit",
+                        "order_id": str(it.get("orderId") or ""),
+                        "coin": coin,
+                        "quote_coin": quote,
+                        "side": side,
+                        "price": price,
+                        "qty": qty,
+                        "notional": price * qty,
+                        "status": "open",
+                    })
+            except Exception as e:
+                log.warning("fetch_open_orders Bybit: %s", e)
+
+        if self.cfg.has_okx:
+            try:
+                items = await self._okx("/api/v5/trade/orders-pending", {"instType": "SPOT"})
+                for it in items:
+                    sym = str(it.get("instId") or "")
+                    coin, quote = split_symbol(sym)
+                    price = _num(it.get("px")) or 0.0
+                    qty = _num(it.get("sz")) or 0.0
+                    side = str(it.get("side") or "").lower()
+                    out.append({
+                        "exchange": "OKX",
+                        "order_id": str(it.get("ordId") or ""),
+                        "coin": coin,
+                        "quote_coin": quote,
+                        "side": side,
+                        "price": price,
+                        "qty": qty,
+                        "notional": price * qty,
+                        "status": "open",
+                    })
+            except Exception as e:
+                log.warning("fetch_open_orders OKX: %s", e)
+
+        return out
 
 
 def split_symbol(symbol: str) -> tuple[str, str]:

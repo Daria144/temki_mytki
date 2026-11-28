@@ -676,11 +676,18 @@ class Storage:
         start, end = bounds
         placeholders = ", ".join("?" for _ in statuses)
         with self._conn() as c:
-            row = c.execute(
-                f"SELECT COALESCE(SUM(notional), 0) AS s FROM orders "
-                f"WHERE status IN ({placeholders}) AND created_at >= ? AND created_at < ?",
-                (*statuses, start, end),
-            ).fetchone()
+            if "filled" in statuses and len(statuses) == 1:
+                row = c.execute(
+                    "SELECT COALESCE(SUM(notional), 0) AS s FROM orders "
+                    "WHERE status = 'filled' AND COALESCE(filled_at, created_at) >= ? AND COALESCE(filled_at, created_at) < ?",
+                    (start, end),
+                ).fetchone()
+            else:
+                row = c.execute(
+                    f"SELECT COALESCE(SUM(notional), 0) AS s FROM orders "
+                    f"WHERE status IN ({placeholders}) AND created_at >= ? AND created_at < ?",
+                    (*statuses, start, end),
+                ).fetchone()
             return float(row["s"])
 
     def deployed_in_month(self, month: str) -> float:
@@ -691,6 +698,18 @@ class Storage:
         бот вважав, що вкладає більше, ніж насправді, і сам собі занижував порції.
         """
         return self._sum_notional(month, ("filled",))
+
+    def deployed_in_days(self, days: int = 7) -> float:
+        """Скільки грошей вкладено у монети або чекає в лімітках за останні N днів."""
+        cutoff = int(time.time()) - days * 86400
+        with self._conn() as c:
+            row = c.execute(
+                "SELECT COALESCE(SUM(notional), 0) AS s FROM orders "
+                "WHERE (status = 'filled' AND COALESCE(filled_at, created_at) >= ?) "
+                "OR (status IN ('open', 'pending_confirm') AND created_at >= ?)",
+                (cutoff, cutoff),
+            ).fetchone()
+            return float(row["s"])
 
     def reserved_in_month(self, month: str) -> float:
         """Скільки висить у виставлених заявках (ще не витрачено, але вже обіцяно).
@@ -712,6 +731,48 @@ class Storage:
                 "WHERE status IN ('open', 'pending_confirm')"
             ).fetchone()
             return float(row["s"])
+
+    def reconcile_orders_with_trades(self) -> list[dict]:
+        """Автоматично переводить відкриті/очікуючі ордери у 'filled', якщо на біржі є відповідна угода."""
+        reconciled = []
+        with self._conn() as c:
+            open_orders = c.execute(
+                "SELECT * FROM orders WHERE status IN ('open', 'pending_confirm')"
+            ).fetchall()
+            if not open_orders:
+                return []
+            trades = c.execute(
+                "SELECT * FROM exchange_trades WHERE side='buy' ORDER BY ts ASC"
+            ).fetchall()
+            if not trades:
+                return []
+
+            trade_dicts = [dict(t) for t in trades]
+            for o in open_orders:
+                oid = o["id"]
+                coin = o["coin"]
+                price = float(o["price"])
+                created = int(o["created_at"])
+                matches = [
+                    t for t in trade_dicts
+                    if t["coin"] == coin
+                    and t["ts"] >= created - 3600
+                    and abs(float(t["price"]) - price) / price <= 0.003
+                ]
+                if matches:
+                    m = matches[0]
+                    fill_ts = int(m["ts"])
+                    c.execute(
+                        "UPDATE orders SET status='filled', filled_at=?, runaway=0 WHERE id=?",
+                        (fill_ts, oid),
+                    )
+                    rec_order = dict(o)
+                    rec_order["status"] = "filled"
+                    rec_order["filled_at"] = fill_ts
+                    rec_order["exchange"] = m["exchange"]
+                    rec_order["fill_price"] = m["price"]
+                    reconciled.append(rec_order)
+        return reconciled
 
     # --- recommendations / orders ---
     def save_recommendation(self, rec: Recommendation) -> int:

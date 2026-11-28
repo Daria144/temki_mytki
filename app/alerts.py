@@ -316,10 +316,38 @@ async def daily_check(bot, services):
         log.exception("daily_check: gather failed")
         return
 
+    # 1. Автоматична звірка з біржами через API
+    reconciled = []
+    reader = getattr(services, "portfolio", None)
+    if reader is not None and (reader.cfg.has_bybit or reader.cfg.has_okx):
+        try:
+            sync_res = await reader.sync_trades(services.storage)
+            reconciled = sync_res.get("reconciled", [])
+        except Exception:  # noqa: BLE001
+            log.exception("daily_check: sync_trades failed")
+    else:
+        try:
+            reconciled = services.storage.reconcile_orders_with_trades()
+        except Exception:  # noqa: BLE001
+            pass
+
+    if reconciled and services.storage.alerts_enabled() and config.owner_id:
+        out = [
+            "🎉 Ордери автоматично підтверджено за угодами з біржі:",
+            "",
+        ]
+        for o in reconciled:
+            out.append(f"• {o['coin']} по ${fmt_price(o.get('fill_price') or o['price'])} ({fmt_usd(o['notional'])}) на {o.get('exchange', 'біржі')}")
+        out.append("\nЯ врахувала їх у твоєму портфелі.")
+        try:
+            await bot.send_message(config.owner_id, "\n".join(out))
+        except Exception:  # noqa: BLE001
+            log.exception("send reconciled notice failed")
+
     now = int(time.time())
     redetect_cooldown = 14 * DAY  # після «не спрацював» не питаємо знову певний час
 
-    # Відстеження спрацювань (за способом А — по ринковій ціні).
+    # Відстеження спрацювань (за ринковою ціною, якщо API бірж недоступне).
     # Не вважаємо виконаним мовчки — позначаємо pending_confirm і просимо підтвердити.
     detected = []
     for o in services.storage.open_orders():

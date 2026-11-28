@@ -246,6 +246,20 @@ async def cb_done(callback: CallbackQuery, services: Services):
 async def cmd_orders(message: Message, services: Services):
     if not _allowed(message.from_user.id):
         return
+
+    # Авто-синхронізація угод з бірж і закриття виконаних ордерів
+    reader = getattr(services, "portfolio", None)
+    if reader is not None and (reader.cfg.has_bybit or reader.cfg.has_okx):
+        try:
+            await reader.sync_trades(services.storage)
+        except Exception:  # noqa: BLE001
+            pass
+    else:
+        try:
+            services.storage.reconcile_orders_with_trades()
+        except Exception:  # noqa: BLE001
+            pass
+
     rows = services.storage.open_orders()
     if not rows:
         await message.answer("Немає активних ордерів у журналі.")

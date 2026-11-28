@@ -127,16 +127,38 @@ async def recommend(services, amount: Optional[float] = None) -> Tuple[Recommend
     data, fng = await gather(services)
     bstatus = budget.status(services.storage)
 
+    position = services.storage.position_summary()
+    avg_entry = position.get("avg_entry", {})
+    is_below_dca = any(
+        data.get(c, {}).get("price", 0) < avg_entry[c]
+        for c in avg_entry
+        if data.get(c, {}).get("price") and avg_entry.get(c)
+    )
+
+    free_stables = None
+    reader = getattr(services, "portfolio", None)
+    if reader is not None:
+        try:
+            tb = await reader.trading_stables_balance()
+            free_stables = tb.get("free", tb.get("total", 0.0))
+        except Exception:  # noqa: BLE001
+            pass
+
     if amount:
         # Явно задана сума — поважаємо вибір користувача (ручний режим).
         amt = amount
     elif bstatus["active"]:
-        # Суму не задано, але є місячний бюджет — беремо розумну порцію (темп + просадка).
-        amt = budget.suggested_tranche(bstatus, budget.is_dip(data, fng))
+        # Суму не задано, але є місячний бюджет — беремо розумну порцію (темп + просадка + DCA).
+        amt = budget.suggested_tranche(
+            bstatus,
+            budget.is_dip(data, fng),
+            storage=services.storage,
+            is_below_dca=is_below_dca,
+            free_stables=free_stables,
+        )
     else:
         amt = services.storage.get_base(config.base_amount)
 
-    position = services.storage.position_summary()
     learning_hint = learning.ai_hint(services.storage)
     depth = learning.depth_factor(services.storage)
     allocation = allocation_context(services.storage, data)
@@ -145,6 +167,14 @@ async def recommend(services, amount: Optional[float] = None) -> Tuple[Recommend
         bstatus if bstatus["active"] else None,
         learning_hint, depth, allocation,
     )
+
+    # Мʼяке попередження, якщо за останні 7 днів уже задіяно тижневу норму
+    if bstatus.get("active") and not amount:
+        weekly = bstatus.get("total", 0.0) / 4.0
+        if services.storage.deployed_in_days(7) >= weekly and rec.has_orders():
+            warn = "💡 За останні 7 днів тижневу норму вже вкладено. Якщо не поспішаєш — можна дочекатись наступного тижня."
+            rec.note = f"{rec.note}\n({warn})" if rec.note else f"({warn})"
+
     rec_id = services.storage.save_recommendation(rec)
     return rec, rec_id
 

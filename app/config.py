@@ -32,7 +32,7 @@ class Config:
     min_notional: float = _float("MIN_NOTIONAL", 5.0)
     # Мінімальний "осмислений" ордер: менше ставити не варто (комісії/морока).
     # Бот зменшує кількість сходинок або пропускає монету, щоб кожен ордер був >= цього.
-    min_order: float = _float("MIN_ORDER", 25.0)
+    min_order: float = _float("MIN_ORDER", 20.0)
     stale_days: int = _int("STALE_DAYS", 14)
     db_path: str = os.getenv("DB_PATH", "invest_bot.db")
     # Локальний CA-bundle (потрібен лише за корпоративним TLS-проксі). На сервері — порожній.

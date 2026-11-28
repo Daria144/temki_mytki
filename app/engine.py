@@ -8,15 +8,13 @@ from typing import Dict, List, Optional
 from app import indicators as ind
 from app.config import config
 
-# Новий ордер по монеті має бути щонайменше на стільки % ГЛИБШЕ за найнижчий уже відкритий.
-DUP_GAP_PCT = 2.0
+# Новий ордер по монеті не повинен дублювати вже виставлений ближче ніж на стільки %.
+DUP_GAP_PCT = 1.5
 
 # Наскільки глибше за НИНІШНЮ ціну взагалі має сенс ставити лімітку.
-# Правило "лише глибше за старі заявки" саме по собі не тримається за ринок:
-# поки старі висять, кожна наступна йде ще нижче, і драбинка тікає в підвал
-# (у серпні по BTC доїхало до −13% від ринку — така заявка не мала шансів).
-# Це стеля глибини, а не поріг стратегії: заявка далі неї просто не ставиться.
-MAX_DEPTH_PCT = 8.0
+# Для 5-річного горизонту розширюємо стелю до 12%, щоб ловити сильні проливи,
+# але не ставити безглуздих заявок на -15%..-20%.
+MAX_DEPTH_PCT = 12.0
 
 # Що сказати, коли всі рівні по монеті не пройшли перевірку глибини/дублювання.
 TOO_DEEP_NOTE = (
@@ -139,10 +137,6 @@ def guard_orders(coin: str, price: float, orders: List[Order],
                  budget_cap: Optional[float] = None):
     """Єдиний набір перевірок безпеки для будь-якої драбинки — і від AI, і від формули.
 
-    Раніше ці правила діяли лише в AI-гілці, тож у формульному режимі бот міг
-    поставити заявку впритул до вже відкритої (9 серпня саме так і сталось).
-    Тепер обидва шляхи проходять тут, і правила однакові.
-
     Повертає (ордери, що лишились; пояснення для користувачки — або порожній рядок).
     """
     if not orders:
@@ -152,14 +146,25 @@ def guard_orders(coin: str, price: float, orders: List[Order],
     floor = price * (1 - MAX_DEPTH_PCT / 100.0)
     kept = [o for o in orders if o.price >= floor]
 
-    # 2. Не дублюємо вже виставлене: нові рівні лише помітно глибше за найнижчу відкриту лімітку.
+    # 2. Не дублюємо вже виставлені заявки: уникаємо колізій у межах +-DUP_GAP_PCT %
     by_coin = open_by_coin or {}
     existing = by_coin.get(coin) or by_coin.get(coin.upper())
-    if existing and existing.get("min_price"):
-        ceiling = float(existing["min_price"]) * (1 - DUP_GAP_PCT / 100.0)
-        kept = [o for o in kept if o.price < ceiling]
+    if existing:
+        existing_prices = []
+        if existing.get("prices"):
+            existing_prices.extend(float(p) for p in existing["prices"])
+        elif existing.get("min_price"):
+            existing_prices.append(float(existing["min_price"]))
+            if existing.get("max_price") and float(existing["max_price"]) != float(existing["min_price"]):
+                existing_prices.append(float(existing["max_price"]))
 
-    # Якщо саме ці два правила лишили нас ні з чим — заявку не вигадуємо, а пояснюємо.
+        if existing_prices:
+            kept = [
+                o for o in kept
+                if not any(abs(o.price - p) / p < DUP_GAP_PCT / 100.0 for p in existing_prices)
+            ]
+
+    # Якщо саме ці правила лишили нас ні з чим — заявку не вигадуємо, а пояснюємо.
     note = TOO_DEEP_NOTE.format(coin=coin) if not kept else ""
 
     # 3. Дрібні ордери не варті комісій і мороки.
@@ -179,27 +184,73 @@ def guard_orders(coin: str, price: float, orders: List[Order],
 
 
 def _ladder(coin: str, price: float, amount: float, atr_pct: Optional[float],
-            moment: str, rungs: int) -> List[Order]:
+            moment: str, rungs: int, fng: Optional[int] = None,
+            mayer: Optional[float] = None, is_below_dca: bool = False) -> List[Order]:
+    """Адаптивна драбинка для 5-річного накопичення (DCA):
+    - Дешева зона (F&G < 40 або нижче середньої входу): 50% якір біля ринку (-0.4%), 50% відкат.
+    - Нейтральна зона (F&G 40..60): 35% якір (-0.4%), 65% відкат.
+    - Гаряча зона (F&G > 60): 0% якір (по ринку не беремо!), 100% у глибокі лімітки (-3.5%..-8.5%).
+    - При 1 сходинці: у дешевій зоні ставимо ближче (-1.2%), у звичайній — на відкат (-2.5%..-3.5%).
+    """
     if amount < config.min_order:
         return []
-    u = max(0.015, min(0.04, atr_pct if atr_pct else 0.03))
-    if moment == "pricey":
-        drops = [0.4 * u]
+
+    u = max(0.015, min(0.04, atr_pct if atr_pct else 0.025))
+    fng_val = fng if fng is not None else (30 if moment == "buy" else (65 if moment == "pricey" else 50))
+    mayer_val = mayer if mayer is not None else 1.0
+
+    is_cheap = (fng_val < 40) or is_below_dca or (mayer_val < 1.0)
+    is_hot = (fng_val > 60) or (mayer_val > 1.25) or (moment == "pricey")
+
+    n = min(rungs, int(amount // config.min_order))
+    if n <= 0:
+        return []
+
+    if n == 1:
+        if is_cheap:
+            drop = 0.012
+        elif is_hot:
+            drop = max(0.035, round(1.2 * u, 3))
+        else:
+            drop = max(0.025, round(1.0 * u, 3))
+        p = round(price * (1 - drop), 2 if price >= 1 else 6)
+        qty = amount / p
+        return [Order(coin=coin, price=p, qty=qty, notional=round(amount, 2))]
+
+    if n == 2:
+        if is_cheap:
+            weights = [0.50, 0.50]
+            drops = [0.004, max(0.035, round(1.5 * u, 3))]
+        elif is_hot:
+            weights = [0.45, 0.55]
+            drops = [max(0.035, round(1.2 * u, 3)), max(0.065, round(2.5 * u, 3))]
+        else:
+            weights = [0.35, 0.65]
+            drops = [0.004, max(0.035, round(1.5 * u, 3))]
+
+        orders = []
+        for w, d in zip(weights, drops):
+            part = round(amount * w, 2)
+            p = round(price * (1 - d), 2 if price >= 1 else 6)
+            orders.append(Order(coin=coin, price=p, qty=part / p, notional=part))
+        return orders
+
+    # 3 сходинки:
+    if is_cheap:
+        weights = [0.40, 0.30, 0.30]
+        drops = [0.004, max(0.030, round(1.2 * u, 3)), max(0.060, round(2.4 * u, 3))]
+    elif is_hot:
+        weights = [0.30, 0.35, 0.35]
+        drops = [max(0.035, round(1.2 * u, 3)), max(0.060, round(2.2 * u, 3)), max(0.085, round(3.2 * u, 3))]
     else:
-        drops = [1.0 * u, 2.2 * u, 3.6 * u][:rungs]
+        weights = [0.30, 0.35, 0.35]
+        drops = [0.004, max(0.035, round(1.3 * u, 3)), max(0.070, round(2.6 * u, 3))]
 
-    n = len(drops)
-    while n > 1 and amount / n < config.min_order:
-        n -= 1
-    drops = drops[:n]
-    per = amount / n
-
-    orders: List[Order] = []
-    for drop in drops:
-        p = price * (1 - drop)
-        p = round(p, 2) if p >= 1 else round(p, 6)
-        qty = per / p
-        orders.append(Order(coin=coin, price=p, qty=qty, notional=round(per, 2)))
+    orders = []
+    for w, d in zip(weights, drops):
+        part = round(amount * w, 2)
+        p = round(price * (1 - d), 2 if price >= 1 else 6)
+        orders.append(Order(coin=coin, price=p, qty=part / p, notional=part))
     return orders
 
 
@@ -217,14 +268,16 @@ def analyze(data: Dict[str, Dict], fng: int, amount: float,
 
     avg = sum(c["score"] for c in raw.values()) / len(raw)
 
-    if avg >= config.good_moment_score:
+    extreme_greed = fng >= 75 or any(c["mayer"] and c["mayer"] >= 1.4 for c in raw.values())
+
+    if extreme_greed:
+        moment, mult, head = "wait", 0.0, "⏳ Зараз сильна жадібність на ринку — краще почекати кращого моменту."
+    elif avg >= config.good_moment_score:
         moment, mult, head = "buy", 1.0, "✅ Зараз добрий момент вкласти."
-    elif avg >= 45:
+    elif avg >= 40:
         moment, mult, head = "ok", 1.0, "🟢 Можна потроху докуповувати."
-    elif avg >= 33:
-        moment, mult, head = "pricey", 0.4, "🟡 Дорогувато — лише невелика докупка."
     else:
-        moment, mult, head = "wait", 0.0, "⏳ Зараз дорого — раджу почекати. Я напишу, коли стане вигідно."
+        moment, mult, head = "pricey", 0.8, "🟡 Ринок вище середнього — лише обережні лімітки на відкат."
 
     total = amount * mult
     weight_sum = sum(max(c["score"], 1.0) for c in raw.values())
@@ -232,10 +285,12 @@ def analyze(data: Dict[str, Dict], fng: int, amount: float,
     coins: List[CoinPlan] = []
     for coin, c in raw.items():
         d = c["d"]
-        weight = max(c["score"], 1.0) / weight_sum
+        raw_w = max(c["score"], 1.0) / weight_sum
+        # Утримуємо баланс між BTC та ETH у межах 35%..65%
+        weight = max(0.35, min(0.65, raw_w)) if len(raw) == 2 else raw_w
         coin_amount = total * weight
         vol = ind.volatility(d["closes"], 14)
-        orders = _ladder(coin, d["price"], coin_amount, vol, moment, config.rungs) if moment != "wait" else []
+        orders = _ladder(coin, d["price"], coin_amount, vol, moment, config.rungs, fng=fng, mayer=c["mayer"]) if moment != "wait" else []
         orders, blocked = guard_orders(coin, d["price"], orders, open_by_coin, coin_amount)
         coins.append(CoinPlan(
             coin=coin,
@@ -308,19 +363,28 @@ def _ladder_from_drops(coin: str, price: float, amount: float, drops_pct: List[f
     """Будує ордери з відсотків просадки, які запропонував AI. Ціни рахує бот (не AI)."""
     if amount < config.min_order or not drops_pct:
         return []
-    # Безпека: кожна просадка в межах 0.2%..15%, не більше 5 сходинок
-    drops = sorted({_clamp(x, 0.2, 15.0) for x in drops_pct})[:5]
+    # Безпека: кожна просадка в межах 0.2%..11.0%, не більше 4 сходинок
+    drops = sorted({_clamp(x, 0.2, 11.0) for x in drops_pct})[:4]
     n = len(drops)
     while n > 1 and amount / n < config.min_order:
         n -= 1
     drops = drops[:n]
-    per = amount / n
+    if n == 1:
+        weights = [1.0]
+    elif n == 2:
+        weights = [0.45, 0.55] if drops[0] < 1.0 else [0.40, 0.60]
+    elif n == 3:
+        weights = [0.35, 0.35, 0.30]
+    else:
+        weights = [1.0 / n] * n
+
     orders: List[Order] = []
-    for drop in drops:
+    for drop, w in zip(drops, weights):
+        per = round(amount * w, 2)
         p = price * (1 - drop / 100.0)
         p = round(p, 2) if p >= 1 else round(p, 6)
         qty = per / p
-        orders.append(Order(coin=coin, price=p, qty=qty, notional=round(per, 2)))
+        orders.append(Order(coin=coin, price=p, qty=qty, notional=per))
     return orders
 
 
@@ -340,6 +404,9 @@ def build_from_ai(data: Dict[str, Dict], fng: int, amount: float, decision: Dict
     moment = str(decision.get("moment", "wait"))
     headline = str(decision.get("headline", "")).strip() or "Рекомендація на основі аналізу ринку."
     deploy = _clamp(float(decision.get("deploy_now_pct", 0) or 0), 0.0, 100.0) / 100.0
+    # На 5-річному горизонті: якщо момент buy/accumulate, використовуємо виділений транш повністю
+    if moment in ("buy", "accumulate", "ok") and deploy < 0.7:
+        deploy = 1.0
     total_now = amount * deploy
 
     coins_dec = decision.get("coins", []) or []

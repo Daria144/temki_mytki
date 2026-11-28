@@ -91,13 +91,18 @@ def unused_free(storage) -> float:
     return round(max(float(st["remaining"]) - float(reserved or 0.0), 0.0), 2)
 
 
-def suggested_tranche(st: dict, dip: bool = False) -> float:
+def suggested_tranche(st: dict, dip: bool = False,
+                      storage=None,
+                      is_below_dca: bool = False,
+                      free_stables: Optional[float] = None) -> float:
     """Скільки МАКСИМУМ розумно вкласти за ОДНУ докупку, щоб розтягнути бюджет на місяць.
 
-    Гібрид: базовий темп — тижнева порція (бюджет / к-сть тижнів місяця).
-    На просадці дозволяємо до 2× тижневої порції ("вкладаємо більше, коли дешево").
-    Ніколи не більше за залишок. Наприкінці місяця стеля плавно піднімається до залишку,
-    щоб встигнути (мʼякий catchup), але форсувати не змушуємо — недовкладене перенесеться.
+    Гібрид для 5-річного DCA:
+    - базовий темп — тижнева порція (бюджет / 4 тижні)
+    - на просадці (dip) або коли ціна нижче середньої входу (DCA boost) — до 1.5x..2x
+    - жорсткий запобіжник: не більше 45% місячного бюджету за 1 раунд
+    - стеля за вільними стейблами на біржі (free_stables)
+    - враховує вже задіяне за останні 7 днів (rolling 7d quota)
     """
     if not st.get("active"):
         return 0.0
@@ -106,27 +111,49 @@ def suggested_tranche(st: dict, dip: bool = False) -> float:
         return 0.0
     total = float(st.get("total", 0.0))
     days_total = int(st.get("days_total", 30))
-    behind = float(st.get("behind", 0.0))                 # наскільки відстаємо від рівномірного темпу
+    behind = float(st.get("behind", 0.0))
 
-    weeks_total = max(round(days_total / 7), 1)          # ~4 тижні
-    weekly = total / weeks_total                          # базова тижнева порція
-    cap = weekly * 2 if dip else weekly                   # на просадці — до 2×
+    weeks_total = max(round(days_total / 7), 1)  # ~4 тижні
+    weekly = total / weeks_total                  # базова тижнева порція
 
-    # МʼЯКИЙ catchup: дозволяємо дотягнути лише до рівномірного темпу (закрити відставання),
-    # а не зливати весь залишок. Форсувати не змушуємо — рішення % все одно за AI/формулою.
+    mult = 1.0
+    if dip:
+        mult += 0.5
+    if is_below_dca:
+        mult += 0.3
+    cap = weekly * mult
+
+    # МʼЯКИЙ catchup: дозволяємо дотягнути лише до рівномірного темпу (закрити відставання)
     if behind > 0:
         cap = max(cap, behind)
 
-    return round(min(cap, remaining), 2)
+    # Запобіжник 1: не більше 45% місячного бюджету за один раунд (завжди лишаємо резерв)
+    max_round_cap = round(total * 0.45, 2)
+    cap = min(cap, max_round_cap)
+
+    # Запобіжник 2: якщо за останні 7 днів уже витрачено багато, даємо помірнішу порцію
+    if storage and hasattr(storage, "deployed_in_days"):
+        recent = storage.deployed_in_days(7)
+        if recent >= weekly and not (dip or is_below_dca):
+            cap = min(cap, weekly * 0.5)
+
+    # Не більше за залишок
+    cap = min(cap, remaining)
+
+    # Запобіжник 3: не більше ніж фактично вільних стейблів на біржі (якщо передано)
+    if free_stables is not None and free_stables > 0:
+        cap = min(cap, free_stables)
+
+    return round(cap, 2)
 
 
 def is_dip(data: dict, fng: int) -> bool:
     """Дешеве вікно для прискорення темпу: сильний страх або помітне падіння за добу."""
-    if fng is not None and fng < 30:
+    if fng is not None and fng < 35:
         return True
     for d in (data or {}).values():
         ch = d.get("change_24h")
-        if ch is not None and ch <= -0.05:
+        if ch is not None and ch <= -0.04:
             return True
     return False
 

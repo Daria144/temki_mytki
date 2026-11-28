@@ -113,13 +113,13 @@ def test_ladder_never_goes_deeper_than_cap():
     price = 63000.0
     orders = [
         Order("BTC", price * 0.97, 1, 40),      # -3%
-        Order("BTC", price * 0.90, 1, 40),      # -10%, задалеко
-        Order("BTC", price * 0.87, 1, 40),      # -13%, серпнева історія
+        Order("BTC", price * 0.90, 1, 40),      # -10% (у межах 12%)
+        Order("BTC", price * 0.85, 1, 40),      # -15%, задалеко
     ]
     kept, note = engine.guard_orders("BTC", price, orders)
-    assert [round(o.price) for o in kept] == [round(price * 0.97)]
+    assert [round(o.price) for o in kept] == [round(price * 0.97), round(price * 0.90)]
     assert note == ""
-    assert MAX_DEPTH_PCT == 8.0
+    assert MAX_DEPTH_PCT == 12.0
 
 
 def test_old_orders_cannot_push_new_one_into_the_basement():
@@ -137,8 +137,8 @@ def test_old_orders_cannot_push_new_one_into_the_basement():
 
 def test_blocked_note_reaches_the_message():
     price = 63000.0
-    open_by_coin = {"BTC": {"count": 1, "notional": 25.0, "min_price": 56877.92,
-                            "max_price": 58816.94}}
+    # Коли всі згенеровані рівні вже зайняті відкритими ордерами, монета блокується з поясненням
+    open_by_coin = {"BTC": {"count": 3, "notional": 75.0, "prices": [62748.0, 60795.0, 59220.0]}}
     data = {"BTC": _falling_market("BTC", price)}
     rec = engine.analyze(data, fng=20, amount=300.0, open_by_coin=open_by_coin)
     text = formatting.format_recommendation(rec)
