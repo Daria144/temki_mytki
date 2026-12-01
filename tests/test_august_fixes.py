@@ -138,7 +138,7 @@ def test_old_orders_cannot_push_new_one_into_the_basement():
 def test_blocked_note_reaches_the_message():
     price = 63000.0
     # Коли всі згенеровані рівні вже зайняті відкритими ордерами, монета блокується з поясненням
-    open_by_coin = {"BTC": {"count": 3, "notional": 75.0, "prices": [62748.0, 60795.0, 59220.0]}}
+    open_by_coin = {"BTC": {"count": 3, "notional": 75.0, "prices": [61740.0, 60165.0, 58275.0]}}
     data = {"BTC": _falling_market("BTC", price)}
     rec = engine.analyze(data, fng=20, amount=300.0, open_by_coin=open_by_coin)
     text = formatting.format_recommendation(rec)

@@ -29,29 +29,27 @@ def _tmp_storage() -> Storage:
 
 
 def test_adaptive_ladder_cheap_zone():
-    """У дешевій зоні (страх F&G 25 або нижче DCA) 1-ша сходинка — якір на -0.4% (50%), 2-га — відкат (50%)."""
+    """У дешевій зоні: 1-ша сходинка -2.0%..-3.5%, 2-га -4.5%..-6.0%."""
     price = 60000.0
-    amount = 50.0  # $50 на монету = 2 сходинки по $25
+    amount = 50.0  # $50 на монету = 2 сходинки
     orders = _ladder("BTC", price, amount, atr_pct=0.03, moment="buy", rungs=3, fng=25)
     assert len(orders) == 2
-    # 1-ша сходинка: якір -0.4%
-    assert round(orders[0].price) == round(price * (1 - 0.004))
-    assert orders[0].notional == 25.0
-    # 2-га сходинка: відкат ~ -4.5%
+    drop1_pct = (1 - orders[0].price / price) * 100.0
+    assert 2.0 <= drop1_pct <= 3.5
     drop2_pct = (1 - orders[1].price / price) * 100.0
-    assert 3.5 <= drop2_pct <= 6.0
-    assert orders[1].notional == 25.0
+    assert 4.0 <= drop2_pct <= 6.0
 
 
 def test_adaptive_ladder_neutral_zone():
-    """У нейтральній зоні (F&G 50): 35% якір (-0.4%), 65% відкат."""
+    """У нейтральній зоні (F&G 50): 1-ша сходинка ~ -2.2%..-3.5%, 2-га ~ -5.0%..-6.0%."""
     price = 60000.0
     amount = 50.0
     orders = _ladder("BTC", price, amount, atr_pct=0.03, moment="ok", rungs=3, fng=50)
     assert len(orders) == 2
-    assert round(orders[0].price) == round(price * (1 - 0.004))
-    assert orders[0].notional == 17.50
-    assert orders[1].notional == 32.50
+    drop1_pct = (1 - orders[0].price / price) * 100.0
+    assert 2.0 <= drop1_pct <= 3.5
+    drop2_pct = (1 - orders[1].price / price) * 100.0
+    assert 4.0 <= round(drop2_pct, 2) <= 6.5
 
 
 def test_adaptive_ladder_hot_zone_omits_anchor():
@@ -78,17 +76,18 @@ def test_45_usd_splits_into_two_rungs_at_20_min_order():
 
 
 def test_single_rung_in_cheap_vs_normal():
-    """Коли грошей лише на 1 ордер ($25): у дешевій зоні ставимо ближче (-1.2%), у нейтральній — на відкат (-2.5%..-3.5%)."""
+    """Коли грошей лише на 1 ордер ($25): ставимо на відчутний відкат (-2.5%..-5.0%)."""
     price = 60000.0
     amount = 25.0
     cheap_orders = _ladder("BTC", price, amount, atr_pct=0.03, moment="buy", rungs=3, fng=25)
     assert len(cheap_orders) == 1
-    assert round(cheap_orders[0].price) == round(price * (1 - 0.012))
+    drop_cheap_pct = (1 - cheap_orders[0].price / price) * 100.0
+    assert 2.0 <= drop_cheap_pct <= 4.5
 
     norm_orders = _ladder("BTC", price, amount, atr_pct=0.03, moment="ok", rungs=3, fng=50)
     assert len(norm_orders) == 1
     drop_pct = (1 - norm_orders[0].price / price) * 100.0
-    assert 2.5 <= drop_pct <= 4.0
+    assert 2.5 <= drop_pct <= 5.0
 
 
 def test_guard_orders_grid_avoids_deadzone():

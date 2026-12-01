@@ -255,12 +255,12 @@ class Market:
         return []
 
     async def fetch_coin(self, coin: str) -> dict:
-        """Ланцюжок джерел: CoinGecko -> Bybit -> Binance -> кеш. Додає weekly_closes (200-тиж.)."""
+        """Ланцюжок джерел: Bybit -> Binance -> CoinGecko -> кеш. Додає weekly_closes (200-тиж.)."""
         key = f"coin_{coin.upper()}"
         sources = (
-            ("CoinGecko", self._fetch_coingecko),
             ("Bybit", self._fetch_bybit),
             ("Binance", self._fetch_binance),
+            ("CoinGecko", self._fetch_coingecko),
         )
         last_err: Exception | None = None
         for name, fn in sources:

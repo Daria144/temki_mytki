@@ -186,16 +186,16 @@ def guard_orders(coin: str, price: float, orders: List[Order],
 def _ladder(coin: str, price: float, amount: float, atr_pct: Optional[float],
             moment: str, rungs: int, fng: Optional[int] = None,
             mayer: Optional[float] = None, is_below_dca: bool = False) -> List[Order]:
-    """Адаптивна драбинка для 5-річного накопичення (DCA):
-    - Дешева зона (F&G < 40 або нижче середньої входу): 50% якір біля ринку (-0.4%), 50% відкат.
-    - Нейтральна зона (F&G 40..60): 35% якір (-0.4%), 65% відкат.
-    - Гаряча зона (F&G > 60): 0% якір (по ринку не беремо!), 100% у глибокі лімітки (-3.5%..-8.5%).
-    - При 1 сходинці: у дешевій зоні ставимо ближче (-1.2%), у звичайній — на відкат (-2.5%..-3.5%).
+    """Адаптивна драбинка лімітних ордерів на реальні просадки:
+    - Жодна заявка не ставиться ближче 1.8%..2.0% (щоб не брати за ринком або вище ринку).
+    - При 1 сходинці: відкат -2.5%..-3.5%.
+    - При 2 сходинках: 1-ша -2.0%..-2.5% (45%), 2-га -4.5%..-6.0% (55%).
+    - При 3 сходинках: 1-ша -2.0%, 2-га -4.5%, 3-тя -7.5%..-9.0%.
     """
     if amount < config.min_order:
         return []
 
-    u = max(0.015, min(0.04, atr_pct if atr_pct else 0.025))
+    u = max(0.018, min(0.04, atr_pct if atr_pct else 0.025))
     fng_val = fng if fng is not None else (30 if moment == "buy" else (65 if moment == "pricey" else 50))
     mayer_val = mayer if mayer is not None else 1.0
 
@@ -207,26 +207,21 @@ def _ladder(coin: str, price: float, amount: float, atr_pct: Optional[float],
         return []
 
     if n == 1:
-        if is_cheap:
-            drop = 0.012
-        elif is_hot:
-            drop = max(0.035, round(1.2 * u, 3))
-        else:
-            drop = max(0.025, round(1.0 * u, 3))
+        drop = max(0.025, round(1.2 * u, 3)) if is_cheap else max(0.035, round(1.5 * u, 3))
         p = round(price * (1 - drop), 2 if price >= 1 else 6)
         qty = amount / p
         return [Order(coin=coin, price=p, qty=qty, notional=round(amount, 2))]
 
     if n == 2:
         if is_cheap:
-            weights = [0.50, 0.50]
-            drops = [0.004, max(0.035, round(1.5 * u, 3))]
-        elif is_hot:
             weights = [0.45, 0.55]
-            drops = [max(0.035, round(1.2 * u, 3)), max(0.065, round(2.5 * u, 3))]
+            drops = [max(0.020, round(1.0 * u, 3)), max(0.045, round(1.8 * u, 3))]
+        elif is_hot:
+            weights = [0.40, 0.60]
+            drops = [max(0.035, round(1.4 * u, 3)), max(0.075, round(2.8 * u, 3))]
         else:
-            weights = [0.35, 0.65]
-            drops = [0.004, max(0.035, round(1.5 * u, 3))]
+            weights = [0.45, 0.55]
+            drops = [max(0.022, round(1.0 * u, 3)), max(0.050, round(2.0 * u, 3))]
 
         orders = []
         for w, d in zip(weights, drops):
@@ -237,14 +232,14 @@ def _ladder(coin: str, price: float, amount: float, atr_pct: Optional[float],
 
     # 3 сходинки:
     if is_cheap:
-        weights = [0.40, 0.30, 0.30]
-        drops = [0.004, max(0.030, round(1.2 * u, 3)), max(0.060, round(2.4 * u, 3))]
+        weights = [0.35, 0.35, 0.30]
+        drops = [max(0.020, round(1.0 * u, 3)), max(0.045, round(1.8 * u, 3)), max(0.075, round(2.8 * u, 3))]
     elif is_hot:
         weights = [0.30, 0.35, 0.35]
-        drops = [max(0.035, round(1.2 * u, 3)), max(0.060, round(2.2 * u, 3)), max(0.085, round(3.2 * u, 3))]
+        drops = [max(0.035, round(1.4 * u, 3)), max(0.065, round(2.4 * u, 3)), max(0.095, round(3.5 * u, 3))]
     else:
-        weights = [0.30, 0.35, 0.35]
-        drops = [0.004, max(0.035, round(1.3 * u, 3)), max(0.070, round(2.6 * u, 3))]
+        weights = [0.35, 0.35, 0.30]
+        drops = [max(0.022, round(1.0 * u, 3)), max(0.050, round(2.0 * u, 3)), max(0.080, round(3.0 * u, 3))]
 
     orders = []
     for w, d in zip(weights, drops):
@@ -363,8 +358,9 @@ def _ladder_from_drops(coin: str, price: float, amount: float, drops_pct: List[f
     """Будує ордери з відсотків просадки, які запропонував AI. Ціни рахує бот (не AI)."""
     if amount < config.min_order or not drops_pct:
         return []
-    # Безпека: кожна просадка в межах 0.2%..11.0%, не більше 4 сходинок
-    drops = sorted({_clamp(x, 0.2, 11.0) for x in drops_pct})[:4]
+    # Безпека: жодна лімітка не ставиться ближче 1.8% до поточної ціни (щоб не брати за ринком або вище ринку).
+    # Діапазон: 1.8%..11.0%, не більше 4 сходинок.
+    drops = sorted({_clamp(x, 1.8, 11.0) for x in drops_pct})[:4]
     n = len(drops)
     while n > 1 and amount / n < config.min_order:
         n -= 1
@@ -372,7 +368,7 @@ def _ladder_from_drops(coin: str, price: float, amount: float, drops_pct: List[f
     if n == 1:
         weights = [1.0]
     elif n == 2:
-        weights = [0.45, 0.55] if drops[0] < 1.0 else [0.40, 0.60]
+        weights = [0.45, 0.55]
     elif n == 3:
         weights = [0.35, 0.35, 0.30]
     else:
@@ -438,10 +434,17 @@ def build_from_ai(data: Dict[str, Dict], fng: int, amount: float, decision: Dict
             weight = max(float(cdec.get("weight_pct", 0) or 0), 0.0) / weight_sum
         coin_amount = total_now * weight
         drops = [float(x) for x in (cdec.get("ladder_drops_pct") or []) if isinstance(x, (int, float))]
-        # При концентрації монета може не мати власних сходинок від AI — даємо одну розумну.
+        # Запобіжник: підтягуємо сходинки до мінімуму 2.0% (щоб не брати за ринком)
+        drops = [max(d_val, 2.0) for d_val in drops]
+        # Якщо бюджету вистачає на 2 сходинки, а AI дав лише 1 — додаємо другу глибшу
+        if coin_amount >= 2 * config.min_order and len(drops) == 1:
+            first_drop = drops[0]
+            drops = [first_drop, round(max(first_drop + 2.5, 4.5), 2)]
+        # При концентрації монета може не мати власних сходинок від AI — даємо дві розумні.
         if focus_coin and coin == focus_coin and not drops:
             vol = ind.volatility(d.get("closes") or [], 14)
-            drops = [round(max(0.5, min(3.0, (vol or 0.02) * 100)), 2)]
+            u = max(0.018, min(0.04, vol if vol else 0.025))
+            drops = [round(max(0.022, 1.0 * u) * 100, 2), round(max(0.050, 2.0 * u) * 100, 2)]
         # Авто-корекція глибини з історії навчання.
         if depth_factor != 1.0 and drops:
             drops = [round(x * depth_factor, 2) for x in drops]
