@@ -1,10 +1,10 @@
 """Інлайн-клавіатури: кожен ордер має власні кнопки «поставив / пропустити»."""
 from typing import Dict, List
 
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup
 
 from app.earn import CORE, STABLES
-from app.formatting import fmt_price, fmt_usd
+from app.formatting import fmt_price, fmt_price_raw, fmt_usd, fmt_usd_raw
 
 
 def flatten_rec(rec) -> List[dict]:
@@ -20,19 +20,41 @@ def build_orders_kb(rec_id: int, flat: List[dict], decisions: Dict[int, str]) ->
     rows = []
     for i, o in enumerate(flat):
         status = decisions.get(i)
+        raw_p = fmt_price_raw(o["price"])
+        raw_u = fmt_usd_raw(o["notional"])
         label = f"#{i + 1} {o['coin']} ${fmt_price(o['price'])} — {fmt_usd(o['notional'])}"
+
+        # Нативні кнопки копіювання в буфер обміну (Telegram Bot API 7.10+)
+        rows.append([
+            InlineKeyboardButton(text=f"📋 {o['coin']} Ціна: {raw_p}", copy_text=CopyTextButton(text=raw_p)),
+            InlineKeyboardButton(text=f"📋 Сума: {raw_u} $", copy_text=CopyTextButton(text=raw_u)),
+        ])
+
         if status == "open":
             rows.append([InlineKeyboardButton(text=f"✅ {label} — поставив", callback_data="noop")])
         elif status == "skipped":
             rows.append([InlineKeyboardButton(text=f"✖️ {label} — пропущено", callback_data="noop")])
         else:
-            # Ордер — велика кнопка на весь рядок; «пропустити» — маленька на піврядка.
-            rows.append([InlineKeyboardButton(text=f"✅ {label}", callback_data=f"o:{rec_id}:{i}:y")])
             rows.append([
-                InlineKeyboardButton(text="✖️ пропустити", callback_data=f"o:{rec_id}:{i}:n"),
-                InlineKeyboardButton(text="⠀", callback_data="noop"),
+                InlineKeyboardButton(text=f"✅ #{i + 1} Поставив", callback_data=f"o:{rec_id}:{i}:y"),
+                InlineKeyboardButton(text="✖️ Пропустити", callback_data=f"o:{rec_id}:{i}:n"),
             ])
     rows.append([InlineKeyboardButton(text="📋 Готово — надіслати звіт", callback_data=f"done:{rec_id}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_order_copy_kb(orders: List[dict]) -> InlineKeyboardMarkup:
+    """Генерує нативні кнопки копіювання в буфер для списку ордерів (ціна + сума)."""
+    rows = []
+    for i, o in enumerate(orders):
+        coin = o.get("coin", "")
+        prefix = f"{coin} " if coin else f"#{i + 1} "
+        raw_p = fmt_price_raw(o["price"])
+        raw_u = fmt_usd_raw(o["notional"])
+        rows.append([
+            InlineKeyboardButton(text=f"📋 {prefix}Ціна: {raw_p}", copy_text=CopyTextButton(text=raw_p)),
+            InlineKeyboardButton(text=f"📋 Сума: {raw_u} $", copy_text=CopyTextButton(text=raw_u)),
+        ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 

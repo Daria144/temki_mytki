@@ -2,6 +2,7 @@
 import datetime
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass
 
@@ -43,6 +44,7 @@ from app.keyboards import (
     build_ibkr_kb,
     build_journal_confirm_kb,
     build_journal_due_kb,
+    build_order_copy_kb,
     build_orders_kb,
     build_portfolio_kb,
     flatten_rec,
@@ -1538,6 +1540,31 @@ async def cmd_alerts(message: Message, command: CommandObject, services: Service
         await message.answer(f"Сповіщення: {state}. /alerts on|off")
 
 
+def _parse_orders_from_text(text: str) -> list[dict]:
+    """Розпізнає монети, ціни та суми ордерів у довільному тексті."""
+    if not text:
+        return []
+    orders = []
+    sections = re.split(
+        r"(?=(?:[📌•\-\*#]|\b)(?:BTC|ETH|SOL|BNB|AVAX|TON|ADA|XRP|DOT|NEAR|LINK)\b)",
+        text,
+        flags=re.IGNORECASE,
+    )
+    for s in sections:
+        coin_m = re.search(r"\b(BTC|ETH|SOL|BNB|AVAX|TON|ADA|XRP|DOT|NEAR|LINK)\b", s, re.IGNORECASE)
+        if not coin_m:
+            continue
+        coin = coin_m.group(1).upper()
+        price_m = re.search(r"\b(?:ціна|price|ціні|курс|@)\b[\s:\$=]*([0-9]+(?:[.,][0-9]+)?)", s, re.IGNORECASE)
+        sum_m = re.search(r"\b(?:сума|суму|notional|вкласти|обсяг|amount)\b[\s:\$]*([0-9]+(?:[.,][0-9]+)?)", s, re.IGNORECASE)
+        if price_m:
+            p = float(price_m.group(1).replace(",", "."))
+            notional = float(sum_m.group(1).replace(",", ".")) if sum_m else 25.0
+            if p > 0 and notional > 0:
+                orders.append({"coin": coin, "price": p, "notional": notional, "qty": notional / p})
+    return orders
+
+
 # Ловилка звичайного тексту — має лишатись ОСТАННЬОЮ в роутері, щоб не перебивати команди.
 @router.message(F.text & ~F.text.startswith("/"))
 async def msg_plain_text(message: Message, services: Services):
@@ -1553,10 +1580,28 @@ async def msg_plain_text(message: Message, services: Services):
     if _wait_started(services.storage, JOURNAL_STATE, JOURNAL_WAIT_SEC):
         await _handle_deposit_text(message, services)
         return
-    await _handle_ibkr_units(message, services)
+    if await _handle_ibkr_units(message, services):
+        return
+
+    # Якщо надіслано текст із ордерами (наприклад з іншого чату/каналу) —
+    # формуємо зручну картку з нативними кнопками копіювання в буфер:
+    parsed = _parse_orders_from_text(message.text or "")
+    if parsed:
+        kb = build_order_copy_kb(parsed)
+        tot = sum(o["notional"] for o in parsed)
+        out = [f"📉 <b>Ордери на {fmt_usd(tot)}</b>\n"]
+        for i, o in enumerate(parsed, 1):
+            coin = o["coin"]
+            raw_p = fmt_price_raw(o["price"])
+            raw_u = fmt_usd_raw(o["notional"])
+            out.append(f"📌 <b>{coin} — ордер #{i}</b>")
+            out.append(f"• Ціна: <code>{raw_p}</code> $")
+            out.append(f"• Сума: <code>{raw_u}</code> $\n")
+        out.append("💡 <i>Тапай кнопки нижче — число миттєво скопіюється в буфер телефону:</i>")
+        await message.answer("\n".join(out), reply_markup=kb, parse_mode="HTML")
 
 
-async def _handle_ibkr_units(message: Message, services: Services):
+async def _handle_ibkr_units(message: Message, services: Services) -> bool:
     """Число після «Зроблено» — це кількість куплених паїв.
 
     Слухаємо лише коротким вікном після натискання кнопки, щоб не реагувати на
@@ -1564,27 +1609,28 @@ async def _handle_ibkr_units(message: Message, services: Services):
     """
     raw = services.storage.get_setting("ibkr_awaiting_units", "") or ""
     if ":" not in raw:
-        return
+        return False
     month, _, ts = raw.partition(":")
     try:
         waiting_since = int(ts)
     except ValueError:
         services.storage.set_setting("ibkr_awaiting_units", "")
-        return
+        return False
     if time.time() - waiting_since > UNITS_WAIT_SEC:
         services.storage.set_setting("ibkr_awaiting_units", "")
-        return
+        return False
 
     services.storage.set_setting("ibkr_awaiting_units", "")
     try:
         units = float((message.text or "").replace(",", ".").strip())
     except ValueError:
-        return
+        return False
     if units <= 0:
         await message.answer("Кількість паїв має бути більшою за 0. Нічого не змінюю.")
-        return
+        return True
 
     services.storage.ibkr_set_units(month, units)
     await message.answer(
         f"✅ Записала: за {month} куплено {fmt_units(units)} паїв. Дивитись усе — /ibkr"
     )
+    return True

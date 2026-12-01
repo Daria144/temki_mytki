@@ -204,3 +204,36 @@ def test_reconcile_orders_with_exchange_trades():
     order = st.get_order(42)
     assert order["status"] == "filled"
     assert order["filled_at"] == now - 3600
+
+
+def test_parse_orders_from_text_and_copy_keyboard():
+    """Розпізнавання стороннього тексту з ордерами та побудова клавіатури копіювання."""
+    from app.handlers import _parse_orders_from_text
+    from app.keyboards import build_order_copy_kb
+
+    text = (
+        "📉 Купівля на $103\n"
+        "📌 BTC — ордер #1\n"
+        "Ціна: 60317 $\n"
+        "Сума: 25.35 $\n"
+        "📌 ETH — ордер #2\n"
+        "Ціна: 1692 $\n"
+        "Сума: 31.04 $\n"
+    )
+    parsed = _parse_orders_from_text(text)
+    assert len(parsed) == 2
+    assert parsed[0]["coin"] == "BTC"
+    assert parsed[0]["price"] == 60317.0
+    assert parsed[0]["notional"] == 25.35
+    assert parsed[1]["coin"] == "ETH"
+    assert parsed[1]["price"] == 1692.0
+    assert parsed[1]["notional"] == 31.04
+
+    kb = build_order_copy_kb(parsed)
+    # Повинно бути 2 рядки кнопок, у кожному рядку по 2 кнопки (Ціна і Сума)
+    assert len(kb.inline_keyboard) == 2
+    btc_row = kb.inline_keyboard[0]
+    assert len(btc_row) == 2
+    assert btc_row[0].copy_text.text == "60317"
+    assert btc_row[1].copy_text.text == "25.35"
+
