@@ -69,20 +69,6 @@ def build_active_orders_kb(orders: List[dict]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def build_ibkr_kb(month: str, status: str | None) -> InlineKeyboardMarkup | None:
-    """Кнопки під нагадуванням про купівлю ETF: «Зроблено» і «Пропустити цього місяця».
-
-    Коли місяць уже закритий (зроблено/пропущено) — кнопок немає, лишається текст.
-    """
-    if status in ("done", "skipped"):
-        return None
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✅ Зроблено", callback_data=f"ibkr:done:{month}")],
-        [InlineKeyboardButton(text="✖️ Пропустити цього місяця",
-                              callback_data=f"ibkr:skip:{month}")],
-    ])
-
-
 # Скільки кнопок «не цікаво» показуємо під сповіщенням. Більше — це вже екран
 # самих кнопок замість поради.
 EARN_MUTE_BUTTONS = 4

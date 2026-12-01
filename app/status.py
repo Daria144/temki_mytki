@@ -16,7 +16,7 @@ import logging
 import time
 from typing import Optional
 
-from app import budget, ibkr, income, journal
+from app import budget, income, journal
 from app.earn import (
     ALT_BUDGET_SHARE,
     ALT_MAX_RANK,
@@ -34,8 +34,6 @@ from app.formatting import (
     QUOTE_OPEN,
     days_word,
     fmt_coin_amount,
-    fmt_eur,
-    fmt_eur_price,
     fmt_money,
     fmt_price,
     fmt_usd,
@@ -45,6 +43,15 @@ from app.portfolio import EARN, SPOT, upgrades
 from app.service import allocation_context, gather, portfolio_pnl
 
 log = logging.getLogger(__name__)
+
+MONTHS_UK = (
+    "січень", "лютий", "березень", "квітень", "травень", "червень",
+    "липень", "серпень", "вересень", "жовтень", "листопад", "грудень",
+)
+
+
+def _month_name(when: datetime.date) -> str:
+    return f"{MONTHS_UK[when.month - 1]} {when.year}"
 
 # Монети, ставку по яких показуємо завжди, навіть якщо їх зараз немає:
 # саме в них лежать або будуть лежати основні гроші.
@@ -103,12 +110,6 @@ async def money_snapshot(services, today: Optional[datetime.date] = None) -> dic
     bstatus = budget.status(storage)
     bstatus["unused"] = budget.unused_free(storage)
 
-    etf = getattr(services, "etf", None)
-    fund = ibkr.fund_for_month(today)
-    price = await ibkr.safe_price(etf, fund)
-    plan = ibkr.month_plan(today, price)
-    start = ibkr.strategy_start(storage)
-
     return {
         "now": datetime.datetime.now(),
         "today": today,
@@ -134,12 +135,6 @@ async def money_snapshot(services, today: Optional[datetime.date] = None) -> dic
         # біржа віддає в самій позиції.
         "product_rates": {(o.exchange, o.coin, o.product): o.apr for o in offers},
         "prices": prices,
-        "ibkr": {
-            "plan": plan,
-            "record": storage.ibkr_get_month(plan["month"]),
-            "totals": ibkr.totals(storage),
-            "years": ibkr.years_elapsed(start, today),
-        },
         "failed": failed,
     }
 
@@ -168,7 +163,6 @@ def _who_lines() -> list:
     return [
         "Пасивна інвесторка, не торгую і не збираюсь: складаю гроші надовго.",
         "Крипта — довгострокове накопичення BTC та ETH лімітними заявками на просадках.",
-        "Окремо, у євро — щомісячні внески в накопичувальні ETF на IBKR.",
         "Живу в Угорщині. Крипта тільки на OKX і Bybit, до обох підключені ключі "
         "лише на читання (мій бот бачить залишки, але нічого не купує сам).",
         "У крипті я не розбираюсь — пояснюй простими словами, без жаргону.",
@@ -238,7 +232,7 @@ def _free_lines(snap: dict) -> list:
     st = snap.get("budget") or {}
     if st.get("active"):
         # Місяць словами: «2026-09» у тексті для людини виглядає як помилка бота.
-        line = (f"Місячний бюджет на {ibkr.month_name(snap['today'])}: всього "
+        line = (f"Місячний бюджет на {_month_name(snap['today'])}: всього "
                 f"{fmt_usd(st['total'])}, реально куплено {fmt_usd(st['deployed'])}")
         if st.get("reserved", 0) > 0:
             line += f", висить у заявках {fmt_usd(st['reserved'])}"
@@ -519,42 +513,6 @@ def _verdict(gain_year: float) -> str:
     return "це нижче мого порога, тому бот і мовчить"
 
 
-def _ibkr_lines(snap: dict) -> list:
-    info = snap.get("ibkr") or {}
-    plan = info.get("plan") or {}
-    fund = plan.get("fund")
-    if fund is None:
-        return []
-    out = ["Це окремо від крипти, у євро, на брокері IBKR. Фонди накопичувальні "
-           "(дивіденди реінвестуються самі), тримаю їх десятиліттями."]
-    line = (f"Цього місяця за календарем: {fund.ticker} ({fund.name}, ISIN {fund.isin}), "
-            f"внесок {fmt_eur(plan.get('amount') or 0)}")
-    if plan.get("price"):
-        line += f", ціна паю зараз {fmt_eur_price(plan['price'])}"
-    if plan.get("units"):
-        line += f" → {ibkr.units_word(plan['units'])}"
-    out.append(line + ".")
-    out.append("Календар простий: серпень — CEMA, решту одинадцяти місяців — WEBN.")
-    out.append(f"Стан цього місяця: {ibkr.status_label((info.get('record') or {}).get('status'))}.")
-
-    tot = info.get("totals") or {}
-    if tot.get("total"):
-        out.append(f"Усього внесено {fmt_eur(tot['total'])} (разом зі стартовою позицією).")
-        for ticker, f in (tot.get("by_fund") or {}).items():
-            if not f.get("invested"):
-                continue
-            actual = f"{f['actual_pct']:.1f}%" if f.get("actual_pct") is not None else "?"
-            out.append(f"• {ticker}: {fmt_eur(f['invested'])}, {ibkr.units_word(f['units'])}, "
-                       f"частка {actual} при цілі {f['target_pct']:.0f}%")
-    years = int(info.get("years") or 0)
-    stage = ibkr.current_stage(years)
-    out.append(f"Етап стратегії (glide path): {stage.label}. Іде {years + 1}-й рік стратегії.")
-    nxt = ibkr.next_stage(info.get("years") or 0)
-    if nxt is not None:
-        out.append(f"Наступний етап — {nxt.label}. Доти структура не змінюється.")
-    return out
-
-
 def _rules_lines() -> list:
     """Без правил порада буде беззмістовною: AI не знає ні порогів, ні пріоритетів."""
     return [
@@ -587,9 +545,7 @@ def _rules_lines() -> list:
         "11. Крипта тільки на OKX і Bybit. Інші біржі, P2P і DeFi не пропонуй.",
         "12. Торгівля, ф'ючерси, боти й турніри — не для мене в принципі: я не торгую. "
         "Бонус за оборот це не пасивний дохід.",
-        "13. ETF ніколи не продаю заради вирівнювання часток — тільки спрямовую нові "
-        "внески в той фонд, якого замало.",
-        "14. Автопродовження вкладів — окремий ризик: біржа часто продовжує вклад уже "
+        "13. Автопродовження вкладів — окремий ризик: біржа часто продовжує вклад уже "
         "під гіршу ставку. Якщо в пропозиції є автопродовження, скажи про це прямо.",
     ]
 
@@ -598,7 +554,7 @@ def _limits_lines(snap: dict) -> list:
     out = [
         "• Це знімок на конкретний час, а не жива стрічка. Ціни й ставки бірж "
         "змінюються щодня.",
-        "• Тут тільки OKX, Bybit та IBKR. Банк, готівка, P2P і будь-що інше сюди не "
+        "• Тут тільки OKX та Bybit. Банк, готівка, P2P і будь-що інше сюди не "
         "входять — не вважай, що інших грошей у мене немає.",
         "• «Крипта, яку я вже купила» — це лише докупки, які записав бот. На біржах "
         "може лежати більше монет, куплених до нього: справжня картина в блоці з "
@@ -631,7 +587,6 @@ def sections(snap: dict) -> list:
          _income_lines(snap)),
         ("НАЙКРАЩІ СТАВКИ ЗАРАЗ", _rates_lines(snap)),
         ("ЧИ НЕ ЛЕЖАТЬ МОЇ ГРОШІ ПІД ГІРШОЮ СТАВКОЮ", _better_place_lines(snap)),
-        ("ETF НА IBKR (окремо від крипти)", _ibkr_lines(snap)),
         ("МОЇ ПРАВИЛА — ЧИТАЙ ЇХ ЯК ОБОВ'ЯЗКОВІ", _rules_lines()),
         ("ЧОГО В ЦИХ ДАНИХ НЕМАЄ", _limits_lines(snap)),
     ]

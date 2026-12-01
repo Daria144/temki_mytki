@@ -10,7 +10,7 @@ from typing import Optional
 from aiogram.types import FSInputFile, LinkPreviewOptions
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
-from app import advisor, budget, ibkr, income, journal, learning
+from app import advisor, budget, income, journal, learning
 from app.config import config
 from app.earn import (
     ALT_MIN_GAIN_YEAR,
@@ -41,13 +41,12 @@ from app.formatting import (
     to_html,
     weekly_review_text,
 )
-from app.handlers import _history_text, ibkr_plan
+from app.handlers import _history_text
 from app.portfolio import SPOT, upgrades
 from app.keyboards import (
     build_alt_topup_kb,
     build_earn_mute_kb,
     build_fill_confirm_kb,
-    build_ibkr_kb,
     build_journal_due_kb,
     build_orders_kb,
     flatten_rec,
@@ -476,70 +475,6 @@ async def monthly_budget_check(bot, services):
                 "Можеш і вручну: /invest <сума>.",
             )
             services.storage.mark_alert(key)
-
-
-# Повторні нагадування про купівлю ETF: лише в ці дні місяця і лише якщо статус
-# досі «нагадано». Більше — це вже досаждання, а не допомога.
-IBKR_REPEAT_DAYS = (5, 12, 20)
-
-
-async def ibkr_check(bot, services, today: Optional[datetime.date] = None):
-    """Нагадування про щомісячну купівлю ETF на IBKR: основне + кілька повторних.
-
-    Дату можна передати явно — це потрібно тестам, планувальник її не передає.
-    """
-    if not services.storage.alerts_enabled() or _quiet_now():
-        return
-    today = today or datetime.date.today()
-    month = ibkr.month_key(today)
-    record = services.storage.ibkr_get_month(month)
-
-    if record is None:
-        # Умова «сьогодні вже не раніше першого робочого дня», а не «саме той день»:
-        # інакше нагадування зникне назовсім, якщо того дня бот лежав.
-        if today < ibkr.first_business_day(today.year, today.month):
-            return
-        plan = await ibkr_plan(services, today)
-        services.storage.ibkr_ensure_month(
-            month, plan["fund"].ticker, plan["amount"], plan["price"]
-        )
-        await _send(
-            bot,
-            ibkr.reminder_text(plan),
-            reply_markup=build_ibkr_kb(month, ibkr.STATUS_REMINDED),
-        )
-        services.storage.mark_alert(f"ibkr_remind_{month}")
-        return
-
-    # Уже зроблено або свідомо пропущено — цього місяця більше не турбуємо.
-    if record.get("status") != ibkr.STATUS_REMINDED or today.day not in IBKR_REPEAT_DAYS:
-        return
-    key = f"ibkr_repeat_{month}_{today.day}"
-    if services.storage.alert_recent(key, 20 * DAY):
-        return
-    plan = await ibkr_plan(services, today)
-    await _send(
-        bot,
-        ibkr.reminder_text(plan, repeat=True),
-        reply_markup=build_ibkr_kb(month, record.get("status")),
-    )
-    services.storage.mark_alert(key)
-
-
-async def ibkr_glide_check(bot, services, today: Optional[datetime.date] = None):
-    """Заздалегідь (за місяць-два) попереджає про зміну структури портфеля."""
-    if not services.storage.alerts_enabled() or _quiet_now():
-        return
-    warn = ibkr.stage_warning(
-        ibkr.strategy_start(services.storage), today or datetime.date.today()
-    )
-    if warn is None:
-        return
-    key = f"ibkr_glide_{warn['stage'].year}"
-    if services.storage.alert_recent(key, 25 * DAY):
-        return
-    await _send(bot, ibkr.stage_warning_text(warn))
-    services.storage.mark_alert(key)
 
 
 # Стрибком вважаємо ріст удвічі АБО на 2 пункти: дрібні коливання ставок —
@@ -1432,9 +1367,6 @@ def setup_scheduler(bot, services) -> AsyncIOScheduler:
     # заднім числом уже не вийде.
     scheduler.add_job(earn_income_check, "cron", hour=3, minute=30, args=[bot, services])
     scheduler.add_job(daily_backup, "cron", hour=4, minute=0, args=[bot, services])
-    # ETF на IBKR: щодня перевіряємо, чи пора нагадати про купівлю цього місяця.
-    scheduler.add_job(ibkr_check, "cron", hour=10, minute=15, args=[bot, services])
-    scheduler.add_job(ibkr_glide_check, "cron", hour=10, minute=45, args=[bot, services])
     # Earn-сповіщення — раз на день і лише коли щось змінилось (див. earn_check).
     scheduler.add_job(earn_check, "cron", hour=10, minute=15, args=[bot, services])
     # Дедлайни акцій — окремо й раніше за earn_check: це нагадування не рахується

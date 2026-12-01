@@ -20,7 +20,6 @@ from app.config import config
 from app.earn import Earn
 from app.formatting import journal_list_text, to_html
 from app.handlers import Services
-from app.ibkr import EtfPrices
 from app.market import Market
 from app.portfolio import PortfolioReader
 from app.status import dump_text, money_snapshot, status_messages
@@ -48,7 +47,6 @@ async def main():
     services = Services(
         storage=storage, market=Market(), earn=Earn(),
         portfolio=PortfolioReader() if config.has_exchange_keys else None,
-        etf=EtfPrices(),
     )
     print(f"ключі бірж: {'є' if config.has_exchange_keys else 'НЕМАЄ (баланси не видно)'}; "
           f"порадник у /status не потрібен взагалі")

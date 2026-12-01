@@ -16,14 +16,13 @@ from aiogram.types import (
     Message,
 )
 
-from app import budget, ibkr, income, learning
+from app import budget, income, learning
 from app.config import config
 from app.earn import ALT_TOPUP_MAX, WATCHED, alt_position, best_instant_rates
 from app.formatting import (
     NO_ADVISOR_NOTE,
     deposit_line,
     deposits_word,
-    fmt_eur,
     fmt_price,
     fmt_units,
     fmt_usd,
@@ -41,7 +40,6 @@ from app.keyboards import (
     build_earn_kb,
     build_earn_mute_kb,
     build_fill_confirm_kb,
-    build_ibkr_kb,
     build_journal_confirm_kb,
     build_journal_due_kb,
     build_order_copy_kb,
@@ -86,8 +84,7 @@ HELP = (
     "/portfolio — мій портфель: монети, середня ціна входу, прибуток і розподіл BTC/ETH\n"
     "/orders — мої активні лімітні ордери (позначити виконаним або скасувати)\n"
     "/budget <сума> — місячний бюджет DCA (/budget 300 або /budget +50)\n"
-    "/earn [сума] — куди покласти вільні гроші + ревізія моїх балансів на біржах\n"
-    "/ibkr — щомісячна купівля ETF на IBKR (окремо від крипти, у євро)\n\n"
+    "/earn [сума] — куди покласти вільні гроші + ревізія моїх балансів на біржах\n\n"
     "Додаткові налаштування:\n"
     "/status — повний стан моїх грошей одним текстом (для чату з AI)\n"
     "/allocation [btc eth] — змінити бажану пропорцію (напр. /allocation 60 40)\n"
@@ -1195,7 +1192,6 @@ async def cmd_better(message: Message, services: Services):
 JOURNAL_WAIT_SEC = 1800
 JOURNAL_STATE = "earn_journal_awaiting"
 JOURNAL_PENDING = "earn_journal_pending"
-IBKR_STATE = "ibkr_awaiting_units"
 
 JOURNAL_ASK = (
     "✍️ Напиши, що ти поклала — вільним текстом, можна кілька рядків за раз.\n\n"
@@ -1229,10 +1225,7 @@ def _wait_started(storage, key: str, ttl: int) -> bool:
 
 
 def _start_wait(storage, key: str, payload: str = "") -> None:
-    """Вмикає очікування тексту й ГАСИТЬ решту: чекати можна лише на щось одне."""
-    for other in (JOURNAL_STATE, IBKR_STATE):
-        if other != key:
-            storage.set_setting(other, "")
+    """Вмикає очікування тексту."""
     stamp = str(int(time.time()))
     storage.set_setting(key, f"{payload}:{stamp}" if payload else stamp)
 
@@ -1407,42 +1400,6 @@ async def cb_alt_topup(callback: CallbackQuery, services: Services):
     )
 
 
-# --- щомісячна купівля ETF на IBKR (євро, окремо від крипти) ---
-
-# Скільки часу після «Зроблено» чекаємо, що вона впише кількість паїв.
-UNITS_WAIT_SEC = 3600
-
-
-async def ibkr_plan(services: Services, today: datetime.date | None = None) -> dict:
-    """План купівлі на цей місяць. Ціна необовʼязкова: без неї план просто без паїв."""
-    today = today or datetime.date.today()
-    fund = ibkr.fund_for_month(today)
-    price = await ibkr.safe_price(getattr(services, "etf", None), fund)
-    return ibkr.month_plan(today, price)
-
-
-@router.message(Command("ibkr"))
-async def cmd_ibkr(message: Message, services: Services):
-    if not _allowed(message.from_user.id):
-        return
-    today = datetime.date.today()
-    start = ibkr.strategy_start(services.storage)
-    plan = await ibkr_plan(services, today)
-    record = services.storage.ibkr_get_month(plan["month"])
-    text = ibkr.status_text(
-        plan,
-        record,
-        services.storage.ibkr_history(6),
-        ibkr.totals(services.storage),
-        start,
-        today,
-    )
-    await message.answer(
-        text,
-        reply_markup=build_ibkr_kb(plan["month"], (record or {}).get("status")),
-    )
-
-
 @router.callback_query(F.data.startswith("em:"))
 async def cb_earn_mute(callback: CallbackQuery, services: Services):
     """«Не цікаво» під earn-сповіщенням: перестаємо радити саме це."""
@@ -1466,62 +1423,6 @@ async def cb_earn_mute(callback: CallbackQuery, services: Services):
         await callback.message.edit_reply_markup(reply_markup=None)
     except Exception:  # noqa: BLE001
         pass
-
-
-@router.callback_query(F.data.startswith("ibkr:"))
-async def cb_ibkr(callback: CallbackQuery, services: Services):
-    """«Зроблено» / «Пропустити цього місяця» під нагадуванням про купівлю ETF."""
-    if not _allowed(callback.from_user.id):
-        await callback.answer()
-        return
-    try:
-        _, action, month = callback.data.split(":")
-    except ValueError:
-        await callback.answer()
-        return
-
-    fund = ibkr.fund_for_month_key(month)
-    if fund is None:
-        await callback.answer()
-        return
-
-    # Запис міг ще не існувати: кнопки бувають і під /ibkr, а не лише під нагадуванням.
-    # Сума не завжди €200 — у місяць CEMA це ціна одного паю, тому питаємо ціну.
-    price = await ibkr.safe_price(getattr(services, "etf", None), fund)
-    amount = ibkr.planned_amount(fund, price)
-    services.storage.ibkr_ensure_month(month, fund.ticker, amount, price)
-
-    if action == "done":
-        services.storage.ibkr_mark_done(month)
-        # Кількість паїв — за бажанням. Просто чекаємо число наступним повідомленням.
-        # Явний стан гасить очікування журналу: чекати можна лише на щось одне.
-        _start_wait(services.storage, IBKR_STATE, month)
-        note = f"Записала: {month} — {fund.ticker} {fmt_eur(amount)}"
-        follow = (
-            f"✅ Записала купівлю за {month}: {fund.ticker}, {fmt_eur(amount)}.\n"
-            "Цього місяця більше не нагадую.\n\n"
-            "Якщо хочеш — напиши, скільки паїв реально купила (просто числом, напр. 15). "
-            "Це не обовʼязково, можна не відповідати."
-        )
-    elif action == "skip":
-        services.storage.ibkr_mark_skipped(month)
-        services.storage.set_setting("ibkr_awaiting_units", "")
-        note = f"Пропущено: {month}"
-        follow = (
-            f"✖️ Добре, {month} пропускаємо — нагадувати більше не буду.\n"
-            "Нічого страшного: пропущений місяць не ламає стратегію, наступний внесок "
-            "піде за календарем як завжди."
-        )
-    else:
-        await callback.answer()
-        return
-
-    try:
-        await callback.message.edit_reply_markup(reply_markup=None)
-    except Exception:  # noqa: BLE001
-        pass
-    await callback.answer(note)
-    await callback.message.answer(follow)
 
 
 @router.message(Command("alerts"))
@@ -1568,19 +1469,11 @@ def _parse_orders_from_text(text: str) -> list[dict]:
 # Ловилка звичайного тексту — має лишатись ОСТАННЬОЮ в роутері, щоб не перебивати команди.
 @router.message(F.text & ~F.text.startswith("/"))
 async def msg_plain_text(message: Message, services: Services):
-    """Єдиний вхід для звичайного тексту — далі розводимо за ЯВНИМ станом.
-
-    Ловилка тут одна свідомо: два незалежні перехоплювачі тексту в одному
-    роутері неминуче почали б красти повідомлення одне в одного. Тому спершу
-    дивимось, чого саме бот зараз чекає: тексту про вклад після кнопки журналу
-    чи числа паїв після кнопки IBKR.
-    """
+    """Єдиний вхід для звичайного тексту."""
     if not _allowed(message.from_user.id):
         return
     if _wait_started(services.storage, JOURNAL_STATE, JOURNAL_WAIT_SEC):
         await _handle_deposit_text(message, services)
-        return
-    if await _handle_ibkr_units(message, services):
         return
 
     # Якщо надіслано текст із ордерами (наприклад з іншого чату/каналу) —
@@ -1599,38 +1492,3 @@ async def msg_plain_text(message: Message, services: Services):
             out.append(f"• Сума: <code>{raw_u}</code> $\n")
         out.append("💡 <i>Тапай кнопки нижче — число миттєво скопіюється в буфер телефону:</i>")
         await message.answer("\n".join(out), reply_markup=kb, parse_mode="HTML")
-
-
-async def _handle_ibkr_units(message: Message, services: Services) -> bool:
-    """Число після «Зроблено» — це кількість куплених паїв.
-
-    Слухаємо лише коротким вікном після натискання кнопки, щоб не реагувати на
-    випадкові повідомлення. Не число — тихо забуваємо про очікування.
-    """
-    raw = services.storage.get_setting("ibkr_awaiting_units", "") or ""
-    if ":" not in raw:
-        return False
-    month, _, ts = raw.partition(":")
-    try:
-        waiting_since = int(ts)
-    except ValueError:
-        services.storage.set_setting("ibkr_awaiting_units", "")
-        return False
-    if time.time() - waiting_since > UNITS_WAIT_SEC:
-        services.storage.set_setting("ibkr_awaiting_units", "")
-        return False
-
-    services.storage.set_setting("ibkr_awaiting_units", "")
-    try:
-        units = float((message.text or "").replace(",", ".").strip())
-    except ValueError:
-        return False
-    if units <= 0:
-        await message.answer("Кількість паїв має бути більшою за 0. Нічого не змінюю.")
-        return True
-
-    services.storage.ibkr_set_units(month, units)
-    await message.answer(
-        f"✅ Записала: за {month} куплено {fmt_units(units)} паїв. Дивитись усе — /ibkr"
-    )
-    return True

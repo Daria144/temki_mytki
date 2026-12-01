@@ -25,7 +25,6 @@ from app.alerts import earn_income_check
 from app.config import config
 from app.earn import Earn
 from app.formatting import journal_list_text, to_html
-from app.ibkr import EtfPrices
 from app.market import Market
 from app.portfolio import PortfolioReader
 from app.status import money_snapshot, sections
@@ -51,7 +50,7 @@ async def main():
     services = types.SimpleNamespace(
         storage=storage, market=Market(), earn=Earn(),
         portfolio=PortfolioReader() if config.has_exchange_keys else None,
-        etf=EtfPrices(), coin_facts=None,
+        coin_facts=None,
     )
     print(f"ключі бірж: {'є' if config.has_exchange_keys else 'НЕМАЄ (заробітку не видно)'}")
     was = storage.earn_income()

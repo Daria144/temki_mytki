@@ -173,34 +173,18 @@ def test_garbage_does_not_become_a_deposit():
 # =====================================================================
 
 def test_journal_button_and_ibkr_button_do_not_steal_each_others_text(tmp_path, monkeypatch):
-    """Головний ризик пункту A1: у боті вже є ловилка тексту для паїв IBKR."""
+    """Натиснули «записати вклад» -> текст іде в журнал."""
     monkeypatch.setattr(config, "owner_id", 1)
     monkeypatch.setattr(config, "gemini_api_key", "")     # формульний розбір
     st = _store(tmp_path, "w3fsm.db")
     svc = _svc(st)
 
-    # 1. Натиснули «записати вклад» -> текст іде в журнал, а не в паї.
+    # Натиснули «записати вклад» -> текст іде в журнал
     asyncio.run(handlers.cb_journal_new(_Cb("ejnew"), svc))
     msg = _Msg("200 usdt bybit savings 6.77")
     asyncio.run(handlers.msg_plain_text(msg, svc))
     assert "Записала 1 вклад" in msg.replies[0]["text"]
     assert st.earn_deposits(STATUS_PENDING)
-
-    # 2. Натиснули «Зроблено» під IBKR -> той самий текст уже про паї.
-    st.ibkr_ensure_month("2026-09", "WEBN", 200.0)
-    handlers._start_wait(st, handlers.IBKR_STATE, "2026-09")
-    msg = _Msg("15")
-    asyncio.run(handlers.msg_plain_text(msg, svc))
-    assert "куплено 15 паїв" in msg.replies[0]["text"]
-    assert st.ibkr_get_month("2026-09")["units"] == 15.0
-
-    # 3. Кнопка журналу гасить очікування IBKR, і навпаки — чекаємо лише на щось одне.
-    handlers._start_wait(st, handlers.IBKR_STATE, "2026-09")
-    asyncio.run(handlers.cb_journal_new(_Cb("ejnew"), svc))
-    assert st.get_setting(handlers.IBKR_STATE, "") == ""
-    handlers._start_wait(st, handlers.JOURNAL_STATE)
-    handlers._start_wait(st, handlers.IBKR_STATE, "2026-09")
-    assert st.get_setting(handlers.JOURNAL_STATE, "") == ""
 
 
 def test_plain_text_without_any_expectation_is_ignored(tmp_path, monkeypatch):

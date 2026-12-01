@@ -252,15 +252,8 @@ def test_rates_block_covers_her_coins_and_forbids_praising_worse(tmp_path):
 
 
 # =====================================================================
-# 4. IBKR і правила
+# 4. Правила
 # =====================================================================
-
-def test_ibkr_block_names_the_fund_of_this_month_and_the_stage(tmp_path):
-    text = _dump(tmp_path, "ibkr.db")
-    assert "WEBN" in text and "IE0003XJA0J9" in text
-    assert "серпень — CEMA" in text
-    assert "Етап стратегії (glide path)" in text
-
 
 def test_rules_carry_every_number_that_makes_advice_meaningful(tmp_path):
     """Без цих правил порада буде загальною — заради них дамп і робився."""
@@ -276,7 +269,6 @@ def test_rules_carry_every_number_that_makes_advice_meaningful(tmp_path):
     assert "Не вигадуй умов" in text
     assert "Угорщина" in text
     assert "тільки на OKX і Bybit" in text
-    assert "ніколи не продаю" in text
     assert "Автопродовження" in text
 
 

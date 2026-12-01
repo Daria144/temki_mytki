@@ -11,7 +11,6 @@ from app.alerts import setup_scheduler
 from app.config import config
 from app.earn import Earn
 from app.handlers import Services, router
-from app.ibkr import EtfPrices
 from app.market import CoinFacts, Market
 from app.portfolio import PortfolioReader
 from app.storage import Storage
@@ -50,13 +49,11 @@ async def main():
     portfolio = PortfolioReader() if config.has_exchange_keys else None
     if portfolio:
         logging.info("Ключі бірж знайдено: рахую з реальних залишків.")
-    # Ціни ETF на Xetra у євро (Deutsche Börse за ISIN, запасне — Yahoo). Без ключів.
-    etf = EtfPrices()
     # Довідка про незнайомі монети (вік, розмір, оборот). Свій кеш і свої запити,
     # щоб рідкісні довідкові виклики не з'їдали ліміт CoinGecko у цін BTC/ETH.
     coin_facts = CoinFacts()
     services = Services(storage=storage, market=market, earn=earn,
-                        portfolio=portfolio, etf=etf, coin_facts=coin_facts)
+                        portfolio=portfolio, coin_facts=coin_facts)
 
     await bot.set_my_commands([
         BotCommand(command="invest",    description="Порада купити крипту зараз (порція з бюджету)"),
@@ -64,7 +61,6 @@ async def main():
         BotCommand(command="orders",    description="Мої активні лімітні ордери"),
         BotCommand(command="budget",    description="Місячний бюджет DCA: залишок і темп"),
         BotCommand(command="earn",      description="Куди покласти вільні гроші + ревізія балансів"),
-        BotCommand(command="ibkr",      description="Щомісячна купівля ETF на IBKR (у євро)"),
     ])
 
     scheduler = setup_scheduler(bot, services)

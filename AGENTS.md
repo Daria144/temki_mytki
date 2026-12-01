@@ -23,7 +23,6 @@ BTC/ETH, стежить за earn-пропозиціями на біржах, б
 - `portfolio.py` — реальні залишки на біржах (read-only ключі).
 - `income.py` / `journal.py` — облік заробітку й журнал earn-вкладів (чого API не віддає).
 - `budget.py` — місячний бюджет DCA.
-- `ibkr.py` — щомісячна купівля ETF.
 - `status.py` — повний копіювальний дамп стану для стороннього AI-чату.
 - `formatting.py` — усі тексти для Telegram, включно з `<pre>`/`<code>` tap-to-copy блоками.
 - `market.py` — зовнішні джерела даних (CoinGecko, Fear&Greed).
