@@ -2,6 +2,7 @@
 import datetime
 import logging
 import re
+import time
 from typing import Optional, Tuple
 
 from app import budget, learning
@@ -143,6 +144,34 @@ async def recommend(services, amount: Optional[float] = None) -> Tuple[Recommend
             free_stables = tb.get("free", tb.get("total", 0.0))
         except Exception:  # noqa: BLE001
             pass
+
+        # Читаємо РЕАЛЬНІ відкриті ордери з бірж (Bybit + OKX), щоб знати справжній стан
+        if reader.cfg.has_bybit or reader.cfg.has_okx:
+            try:
+                real_open = await reader.fetch_open_orders()
+                real_by_coin = {}
+                for ro in real_open:
+                    c = ro["coin"]
+                    px = float(ro["price"])
+                    notional = float(ro.get("notional") or (px * float(ro.get("qty", 0))))
+                    if c not in real_by_coin:
+                        real_by_coin[c] = {"count": 0, "notional": 0.0, "prices": [], "min_price": px, "max_price": px}
+                    real_by_coin[c]["count"] += 1
+                    real_by_coin[c]["notional"] += notional
+                    real_by_coin[c]["prices"].append(px)
+                    real_by_coin[c]["min_price"] = min(real_by_coin[c]["min_price"], px)
+                    real_by_coin[c]["max_price"] = max(real_by_coin[c]["max_price"], px)
+                position["open_by_coin"] = real_by_coin
+                position["open_orders"] = len(real_open)
+
+                # Синхронізуємо локальну БД: ордери, яких уже немає на біржі, позначаємо cancelled
+                open_db_orders = services.storage.open_orders()
+                real_keys = {(ro["coin"], round(ro["price"], 2)) for ro in real_open}
+                for o in open_db_orders:
+                    if (o["coin"], round(o["price"], 2)) not in real_keys and time.time() - o["created_at"] > 900:
+                        services.storage.mark_cancelled(o["id"])
+            except Exception as e:
+                log.warning("recommend: не вдалось отримати реальні open_orders з бірж: %s", e)
 
     if amount:
         # Явно задана сума — поважаємо вибір користувача (ручний режим).
