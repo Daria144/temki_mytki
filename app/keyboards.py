@@ -35,9 +35,11 @@ def build_orders_kb(rec_id: int, flat: List[dict], decisions: Dict[int, str]) ->
         elif status == "skipped":
             rows.append([InlineKeyboardButton(text=f"✖️ {label} — пропущено", callback_data="noop")])
         else:
+            # Ордер — велика кнопка на весь рядок; «пропустити» — маленька на піврядка.
+            rows.append([InlineKeyboardButton(text=f"✅ {label}", callback_data=f"o:{rec_id}:{i}:y")])
             rows.append([
-                InlineKeyboardButton(text=f"✅ #{i + 1} Поставив", callback_data=f"o:{rec_id}:{i}:y"),
-                InlineKeyboardButton(text="✖️ Пропустити", callback_data=f"o:{rec_id}:{i}:n"),
+                InlineKeyboardButton(text="✖️ пропустити", callback_data=f"o:{rec_id}:{i}:n"),
+                InlineKeyboardButton(text="⠀", callback_data="noop"),
             ])
     rows.append([InlineKeyboardButton(text="📋 Готово — надіслати звіт", callback_data=f"done:{rec_id}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
