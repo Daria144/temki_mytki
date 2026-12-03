@@ -236,3 +236,14 @@ def test_parse_orders_from_text_and_copy_keyboard():
     assert btc_row[0].copy_text.text == "60317"
     assert btc_row[1].copy_text.text == "25.35"
 
+
+def test_order_notionals_are_always_whole_dollars():
+    """Суми всіх ордерів мають бути цілими числами доларів без центів."""
+    price = 60000.0
+    for amt in (45.0, 50.0, 64.01, 103.55, 75.89):
+        orders = _ladder("BTC", price, amt, atr_pct=0.03, moment="buy", rungs=3)
+        for o in orders:
+            assert o.notional == round(o.notional)
+            assert o.notional == float(int(o.notional))
+
+

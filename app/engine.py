@@ -187,11 +187,13 @@ def _ladder(coin: str, price: float, amount: float, atr_pct: Optional[float],
             moment: str, rungs: int, fng: Optional[int] = None,
             mayer: Optional[float] = None, is_below_dca: bool = False) -> List[Order]:
     """Адаптивна драбинка лімітних ордерів на реальні просадки:
+    - Сума кожного ордера в доларах — завжди ЦІЛЕ число (без копійок/центів).
     - Жодна заявка не ставиться ближче 1.8%..2.0% (щоб не брати за ринком або вище ринку).
     - При 1 сходинці: відкат -2.5%..-3.5%.
     - При 2 сходинках: 1-ша -2.0%..-2.5% (45%), 2-га -4.5%..-6.0% (55%).
     - При 3 сходинках: 1-ша -2.0%, 2-га -4.5%, 3-тя -7.5%..-9.0%.
     """
+    amount = float(round(amount))
     if amount < config.min_order:
         return []
 
@@ -210,40 +212,50 @@ def _ladder(coin: str, price: float, amount: float, atr_pct: Optional[float],
         drop = max(0.025, round(1.2 * u, 3)) if is_cheap else max(0.035, round(1.5 * u, 3))
         p = round(price * (1 - drop), 2 if price >= 1 else 6)
         qty = amount / p
-        return [Order(coin=coin, price=p, qty=qty, notional=round(amount, 2))]
+        return [Order(coin=coin, price=p, qty=qty, notional=amount)]
 
     if n == 2:
         if is_cheap:
-            weights = [0.45, 0.55]
+            w1 = 0.45
             drops = [max(0.020, round(1.0 * u, 3)), max(0.045, round(1.8 * u, 3))]
         elif is_hot:
-            weights = [0.40, 0.60]
+            w1 = 0.40
             drops = [max(0.035, round(1.4 * u, 3)), max(0.075, round(2.8 * u, 3))]
         else:
-            weights = [0.45, 0.55]
+            w1 = 0.45
             drops = [max(0.022, round(1.0 * u, 3)), max(0.050, round(2.0 * u, 3))]
 
+        part1 = float(round(amount * w1))
+        part2 = float(amount - part1)
+        if part1 < config.min_order or part2 < config.min_order:
+            part1 = float(round(amount / 2))
+            part2 = float(amount - part1)
+        parts = [part1, part2]
+
         orders = []
-        for w, d in zip(weights, drops):
-            part = round(amount * w, 2)
+        for d, part in zip(drops, parts):
             p = round(price * (1 - d), 2 if price >= 1 else 6)
             orders.append(Order(coin=coin, price=p, qty=part / p, notional=part))
         return orders
 
     # 3 сходинки:
     if is_cheap:
-        weights = [0.35, 0.35, 0.30]
+        w1, w2 = 0.35, 0.35
         drops = [max(0.020, round(1.0 * u, 3)), max(0.045, round(1.8 * u, 3)), max(0.075, round(2.8 * u, 3))]
     elif is_hot:
-        weights = [0.30, 0.35, 0.35]
+        w1, w2 = 0.30, 0.35
         drops = [max(0.035, round(1.4 * u, 3)), max(0.065, round(2.4 * u, 3)), max(0.095, round(3.5 * u, 3))]
     else:
-        weights = [0.35, 0.35, 0.30]
+        w1, w2 = 0.35, 0.35
         drops = [max(0.022, round(1.0 * u, 3)), max(0.050, round(2.0 * u, 3)), max(0.080, round(3.0 * u, 3))]
 
+    part1 = float(round(amount * w1))
+    part2 = float(round(amount * w2))
+    part3 = float(amount - part1 - part2)
+    parts = [part1, part2, part3]
+
     orders = []
-    for w, d in zip(weights, drops):
-        part = round(amount * w, 2)
+    for d, part in zip(drops, parts):
         p = round(price * (1 - d), 2 if price >= 1 else 6)
         orders.append(Order(coin=coin, price=p, qty=part / p, notional=part))
     return orders
@@ -274,7 +286,7 @@ def analyze(data: Dict[str, Dict], fng: int, amount: float,
     else:
         moment, mult, head = "pricey", 0.8, "🟡 Ринок вище середнього — лише обережні лімітки на відкат."
 
-    total = amount * mult
+    total = float(round(amount * mult))
     weight_sum = sum(max(c["score"], 1.0) for c in raw.values())
 
     coins: List[CoinPlan] = []
@@ -283,7 +295,7 @@ def analyze(data: Dict[str, Dict], fng: int, amount: float,
         raw_w = max(c["score"], 1.0) / weight_sum
         # Утримуємо баланс між BTC та ETH у межах 35%..65%
         weight = max(0.35, min(0.65, raw_w)) if len(raw) == 2 else raw_w
-        coin_amount = total * weight
+        coin_amount = float(round(total * weight))
         vol = ind.volatility(d["closes"], 14)
         orders = _ladder(coin, d["price"], coin_amount, vol, moment, config.rungs, fng=fng, mayer=c["mayer"]) if moment != "wait" else []
         orders, blocked = guard_orders(coin, d["price"], orders, open_by_coin, coin_amount)
@@ -356,6 +368,7 @@ def coin_snapshot(data: Dict[str, Dict], fng: int) -> List[Dict]:
 
 def _ladder_from_drops(coin: str, price: float, amount: float, drops_pct: List[float]) -> List[Order]:
     """Будує ордери з відсотків просадки, які запропонував AI. Ціни рахує бот (не AI)."""
+    amount = float(round(amount))
     if amount < config.min_order or not drops_pct:
         return []
     # Безпека: жодна лімітка не ставиться ближче 1.8% до поточної ціни (щоб не брати за ринком або вище ринку).
@@ -365,18 +378,29 @@ def _ladder_from_drops(coin: str, price: float, amount: float, drops_pct: List[f
     while n > 1 and amount / n < config.min_order:
         n -= 1
     drops = drops[:n]
+
+    # Розраховуємо цілі доларові суми для кожного ордера (без копійок/центів)
     if n == 1:
-        weights = [1.0]
+        parts = [amount]
     elif n == 2:
-        weights = [0.45, 0.55]
+        part1 = float(round(amount * 0.45))
+        part2 = float(amount - part1)
+        if part1 < config.min_order or part2 < config.min_order:
+            part1 = float(round(amount / 2))
+            part2 = float(amount - part1)
+        parts = [part1, part2]
     elif n == 3:
-        weights = [0.35, 0.35, 0.30]
+        part1 = float(round(amount * 0.35))
+        part2 = float(round(amount * 0.35))
+        part3 = float(amount - part1 - part2)
+        parts = [part1, part2, part3]
     else:
-        weights = [1.0 / n] * n
+        base_per = float(int(amount // n))
+        rem = int(amount - base_per * n)
+        parts = [base_per + (1.0 if idx < rem else 0.0) for idx in range(n)]
 
     orders: List[Order] = []
-    for drop, w in zip(drops, weights):
-        per = round(amount * w, 2)
+    for drop, per in zip(drops, parts):
         p = price * (1 - drop / 100.0)
         p = round(p, 2) if p >= 1 else round(p, 6)
         qty = per / p
@@ -403,7 +427,7 @@ def build_from_ai(data: Dict[str, Dict], fng: int, amount: float, decision: Dict
     # На 5-річному горизонті: якщо момент buy/accumulate, використовуємо виділений транш повністю
     if moment in ("buy", "accumulate", "ok") and deploy < 0.7:
         deploy = 1.0
-    total_now = amount * deploy
+    total_now = float(round(amount * deploy))
 
     coins_dec = decision.get("coins", []) or []
     weight_sum = sum(max(float(c.get("weight_pct", 0) or 0), 0.0) for c in coins_dec) or 1.0
@@ -432,7 +456,7 @@ def build_from_ai(data: Dict[str, Dict], fng: int, amount: float, decision: Dict
             weight = 1.0 if coin == focus_coin else 0.0
         else:
             weight = max(float(cdec.get("weight_pct", 0) or 0), 0.0) / weight_sum
-        coin_amount = total_now * weight
+        coin_amount = float(round(total_now * weight))
         drops = [float(x) for x in (cdec.get("ladder_drops_pct") or []) if isinstance(x, (int, float))]
         # Запобіжник: підтягуємо сходинки до мінімуму 2.0% (щоб не брати за ринком)
         drops = [max(d_val, 2.0) for d_val in drops]

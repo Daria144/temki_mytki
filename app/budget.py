@@ -144,7 +144,8 @@ def suggested_tranche(st: dict, dip: bool = False,
     if free_stables is not None and free_stables > 0:
         cap = min(cap, free_stables)
 
-    return round(cap, 2)
+    # Завжди округлюємо порцію до цілих доларів (без центових хвостів)
+    return float(round(cap))
 
 
 def is_dip(data: dict, fng: int) -> bool:
