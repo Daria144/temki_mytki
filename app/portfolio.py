@@ -772,27 +772,28 @@ class PortfolioReader:
                 log.warning("fetch_open_orders Bybit: %s", e)
 
         if self.cfg.has_okx:
-            try:
-                items = await self._okx("/api/v5/trade/orders-pending", {"instType": "SPOT"})
-                for it in items:
-                    sym = str(it.get("instId") or "")
-                    coin, quote = split_symbol(sym)
-                    price = _num(it.get("px")) or 0.0
-                    qty = _num(it.get("sz")) or 0.0
-                    side = str(it.get("side") or "").lower()
-                    out.append({
-                        "exchange": "OKX",
-                        "order_id": str(it.get("ordId") or ""),
-                        "coin": coin,
-                        "quote_coin": quote,
-                        "side": side,
-                        "price": price,
-                        "qty": qty,
-                        "notional": price * qty,
-                        "status": "open",
-                    })
-            except Exception as e:
-                log.warning("fetch_open_orders OKX: %s", e)
+            for inst_type in ("SPOT", "MARGIN"):
+                try:
+                    items = await self._okx("/api/v5/trade/orders-pending", {"instType": inst_type})
+                    for it in items:
+                        sym = str(it.get("instId") or "")
+                        coin, quote = split_symbol(sym)
+                        price = _num(it.get("px")) or 0.0
+                        qty = _num(it.get("sz")) or 0.0
+                        side = str(it.get("side") or "").lower()
+                        out.append({
+                            "exchange": "OKX",
+                            "order_id": str(it.get("ordId") or ""),
+                            "coin": coin,
+                            "quote_coin": quote,
+                            "side": side,
+                            "price": price,
+                            "qty": qty,
+                            "notional": price * qty,
+                            "status": "open",
+                        })
+                except Exception as e:
+                    log.warning("fetch_open_orders OKX (%s): %s", inst_type, e)
 
         return out
 

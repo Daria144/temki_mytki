@@ -898,6 +898,16 @@ class Storage:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def recent_filled_orders(self, limit: int = 5) -> List[dict]:
+        """Останні виконані ордери (найновіші зверху)."""
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT * FROM orders WHERE status='filled' "
+                "ORDER BY COALESCE(filled_at, created_at) DESC LIMIT ?",
+                (limit,)
+            ).fetchall()
+            return [dict(r) for r in rows]
+
     def orders_to_evaluate(self, horizon: int, before_ts: int) -> List[dict]:
         """Виконані ордери, у яких ще нема оцінки на горизонт і горизонт уже минув."""
         col = f"eval{horizon}"

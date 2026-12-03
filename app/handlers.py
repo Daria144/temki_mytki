@@ -246,39 +246,98 @@ async def cmd_orders(message: Message, services: Services):
     if not _allowed(message.from_user.id):
         return
 
-    # Авто-синхронізація угод з бірж і закриття виконаних ордерів
     reader = getattr(services, "portfolio", None)
+    reconciled = []
+    exchange_open = []
+
+    # 1. Авто-синхронізація угод з бірж і перевірка відкритих ордерів
     if reader is not None and (reader.cfg.has_bybit or reader.cfg.has_okx):
         try:
-            await reader.sync_trades(services.storage)
-        except Exception:  # noqa: BLE001
-            pass
+            res = await reader.sync_trades(services.storage)
+            reconciled = res.get("reconciled", [])
+        except Exception as e:  # noqa: BLE001
+            log.warning("cmd_orders: sync_trades: %s", e)
+        try:
+            exchange_open = await reader.fetch_open_orders()
+        except Exception as e:  # noqa: BLE001
+            log.warning("cmd_orders: fetch_open_orders: %s", e)
     else:
         try:
-            services.storage.reconcile_orders_with_trades()
+            reconciled = services.storage.reconcile_orders_with_trades()
+        except Exception as e:  # noqa: BLE001
+            log.warning("cmd_orders: reconcile: %s", e)
+
+    out = []
+
+    # Якщо щойно зафіксовано виконання ордерів — показуємо радісну новину
+    if reconciled:
+        out.append("🎉 <b>Твої ордери щойно виконались на біржі (монети куплено!):</b>")
+        for o in reconciled:
+            fill_p = o.get("fill_price") or o["price"]
+            dt_s = datetime.datetime.fromtimestamp(o.get("filled_at") or time.time()).strftime("%d.%m о %H:%M")
+            ex = o.get("exchange", "біржі")
+            out.append(f"• <b>{o['coin']}</b> по <b>${fmt_price(fill_p)}</b> ({fmt_usd(o['notional'])}) на {ex} — {dt_s}")
+        out.append("")
+
+    db_open = services.storage.open_orders()
+
+    # Показуємо активні ордери (і прямо з бірж, і з БД)
+    if exchange_open or db_open:
+        out.append("📋 <b>Активні лімітні ордери:</b>")
+        total = 0.0
+        by_coin = {}
+
+        if exchange_open:
+            for o in exchange_open:
+                coin = o["coin"]
+                price = o["price"]
+                notional = o.get("notional") or (price * o.get("qty", 0.0))
+                total += notional
+                by_coin[coin] = by_coin.get(coin, 0.0) + notional
+                out.append(f"• <b>{coin}</b> по <b>${fmt_price(price)}</b> ({fmt_usd(notional)}) на {o['exchange']} [з акаунта]")
+
+        ex_keys = {(eo["coin"], round(eo["price"], 2)) for eo in exchange_open}
+        db_only = [r for r in db_open if (r["coin"], round(r["price"], 2)) not in ex_keys]
+        for r in db_only:
+            coin = r["coin"]
+            price = r["price"]
+            notional = r["notional"]
+            total += notional
+            by_coin[coin] = by_coin.get(coin, 0.0) + notional
+            when = datetime.datetime.fromtimestamp(r["created_at"]).strftime("%d.%m %H:%M")
+            out.append(f"• <b>{coin}</b> по <b>${fmt_price(price)}</b> ({fmt_usd(notional)}) — {when}")
+
+        out.append("")
+        parts = ", ".join(f"{c} {fmt_usd(v)}" for c, v in by_coin.items())
+        out.append(f"💰 <b>Разом чекає у заявках: {fmt_usd(total)}</b> ({parts})")
+        if db_open:
+            out.append("\n✅ — позначити виконаним, ❌ — скасувати:")
+            await message.answer("\n".join(out), reply_markup=build_active_orders_kb(db_open), parse_mode="HTML")
+        else:
+            await message.answer("\n".join(out), parse_mode="HTML")
+        return
+
+    # Якщо зараз немає жодних відкритих ліміток ні на біржі, ні в базі
+    recent_filled = services.storage.recent_filled_orders(5)
+    out.append("✅ <b>Усі твої виставлені лімітки вже виконались на біржі!</b>\n")
+    if recent_filled:
+        out.append("Останні виконані покупки (монети вже в портфелі):")
+        for o in recent_filled:
+            dt_s = datetime.datetime.fromtimestamp(o.get("filled_at") or o["created_at"]).strftime("%d.%m о %H:%M")
+            out.append(f"• <b>{o['coin']}</b> по <b>${fmt_price(o['price'])}</b> ({fmt_usd(o['notional'])}) — {dt_s}")
+        out.append("")
+
+    if reader is not None and (reader.cfg.has_bybit or reader.cfg.has_okx):
+        try:
+            tb = await reader.trading_stables_balance()
+            if tb.get("total", 0) > 0:
+                det = ", ".join(tb.get("details", []))
+                out.append(f"💵 <b>Вільні гроші для нових ордерів: {fmt_usd(tb['free'])}</b> ({det})")
         except Exception:  # noqa: BLE001
             pass
 
-    rows = services.storage.open_orders()
-    if not rows:
-        await message.answer("Немає активних ордерів у журналі.")
-        return
-    total = 0.0
-    by_coin: dict = {}
-    out = ["Твої активні ордери:", ""]
-    for r in rows:
-        when = datetime.datetime.fromtimestamp(r["created_at"]).strftime("%d.%m.%Y %H:%M")
-        out.append(
-            f"• {r['coin']} по ${fmt_price(r['price'])} ({fmt_usd(r['notional'])}) — {when}"
-        )
-        total += r["notional"]
-        by_coin[r["coin"]] = by_coin.get(r["coin"], 0.0) + r["notional"]
-    out.append("")
-    parts = ", ".join(f"{c} {fmt_usd(v)}" for c, v in by_coin.items())
-    out.append(f"💰 Разом: {fmt_usd(total)} ({parts})")
-    out.append("")
-    out.append("✅ — позначити виконаним, ❌ — скасувати:")
-    await message.answer("\n".join(out), reply_markup=build_active_orders_kb(rows))
+    out.append("\n👉 <i>Активних заявок зараз немає. Щоб розставити нові лімітки на просадку — тисни /invest!</i>")
+    await message.answer("\n".join(out), parse_mode="HTML")
 
 
 @router.callback_query(F.data.startswith("cancel:"))
